@@ -1,0 +1,1225 @@
+/*
+  TVCnet unit TRSE-hez (Videoton TV Computer)
+  ===========================================
+
+  A TVCnet egy WiFi modul a Videoton TV Computer magnó aljzatába. Ez a unit
+  TRSE programokból beszélget vele. A protokoll leírása a TVCnet repó
+  PROTOKOLL.md fájljában van: https://github.com/Deybacsi/TVCnet
+
+  A beszélgetés röviden:
+
+  - Mindig a TVC kérdez, a TVCnet csak válaszol. A kérés a magnó MOTOR
+    vonalán (05h port 6. bit, a jobb oldali aljzat a gép hátulját nézve)
+    megy ki soros byte-okként, mint egy szoftveres UART.
+  - A válasz a magnó BEMENETEN (59h port 5. bit) jön vissza félperiódus-
+    kóddal: két él közötti idő a bit (T = 1, 2T = 0).
+  - Mindkét irányban ugyanolyan keret megy:
+      SYNC, LEN, CTRL, DATA (LEN byte), CHK
+    A SYNC a TVC felől A5h, a TVCnet felől 6Ah. A CTRL 0-6. bitje a parancs
+    (a válaszban az állapot), a 7. bit a váltakozó bit. A CHK a LEN, a CTRL
+    és a DATA byte-ok 8 bites összege.
+  - A váltakozó bitből a TVCnet felismeri az ismételt kérést: ha egy válasz
+    elveszik, a TVC pontosan ugyanazt a kérést küldi újra, és a TVCnet az
+    eltárolt választ adja, nem hajtja végre kétszer a feladatot.
+
+  A unit rétegei:
+
+  - L0, a vonal: a "tn_cmd" és a "tn_end" címke közötti assembly rutinok.
+    Ezek a TVCnet repó tvc/tvcnet.inc fájljának (8b0cc0a commit, a motor bit
+    b6-ra átírva) soronkénti
+    átiratai, órajelciklusra (T) számolva 3,125 MHz-en. Mérés nélkül egyetlen
+    utasítást se változtass bennük: a vevő ablakai és az adó bitideje ezen
+    múlik.
+  - L1, a keret: a Cmd() kiküld egy kérést és megvárja a válaszát, a
+    váltakozó bittel és legfeljebb 8 próbával.
+  - L2, parancsonként egy függvény: Ping(), Echo(), ...
+
+  Amit használat közben tudni kell:
+
+  - Amíg egy kérés fut, a megszakítások tiltva vannak (a leglassabb
+    sebességen egy hosszú válasznál kb. 1 s-ig), utána visszakapcsolnak, ha
+    előtte be voltak kapcsolva.
+  - A kód nem futhat a videó RAM-ból: az időzítés a normál RAM sebességével
+    számol. A TRSE programok 19EFh-n kezdődnek, messze a videó RAM alatt.
+  - A unit megőrzi a 05h port hangbitjeit, és frissíti a port ROM-beli
+    másolatát (0B12h), hogy az operációs rendszer ne írja vissza a régit.
+
+  Fontos buktató a szövegeknél (URL, host:port):
+
+  - A TRSE assemblere a szöveg konstansban lévő '//'-t és ';'-t megjegyzés
+    kezdetének veszi, és a szöveg többi részét hiba nélkül eldobja: a
+    "http://example.com/" helyett csak "http:" kerül a programba. Ilyenkor
+    a '/' (47) és a ';' (59) karakterkódjával kell megadni:
+      url : string = ("http:", 47, 47, "example.com/");
+  - Ha a szöveg így több részből áll, a második résztől kezdve a ':' is
+    hibát okoz (az assembler címkének nézi), ezért azt is kóddal (58) kell írni:
+      url : string = ("http:", 47, 47, "example.com", 58, "8080/");
+  - Futás közben összerakott szövegeknél (pl. a felhasználó gépeli be) nincs
+    ilyen gond.
+
+  Miért áll ';keep' minden 'ld' után a lenti assemblyben:
+
+  - A TRSE-nek van egy utólagos optimalizálója a Z80 kódhoz (be van
+    kapcsolva, ha a TRSE beállításaiban a 'post_optimize' be van állítva).
+    Ez az inline assemblyt is átnézi, és kitörli azokat az 'ld' utasításokat,
+    amiket feleslegesnek gondol, például az 'ld e,a' utáni 'ld a,e'-t. Az
+    időzített kódban minden utasítás számít, ezért az optimalizáló nem
+    nyúlhat ezekhez a sorokhoz. A ';keep'-et tartalmazó sort békén hagyja.
+*/
+Unit TVCnet;
+
+var
+	// ----------------------------------------------------------------
+	// A válasz állapotkódjai (PROTOKOLL.md, "Állapotkódok")
+	// ----------------------------------------------------------------
+	const OK : byte = $00;        // kész
+	const NONE : byte = $01;      // nincs futó feladat
+	const BUSY : byte = $02;      // még nincs kész, kérdezd meg kicsit később újra
+	const DATA : byte = $03;      // adat jött, jöhet még
+	const LAST : byte = $04;      // az utolsó adat (a protokollban END)
+	const ERR_UNKNOWN : byte = $40;  // ismeretlen parancs
+	const ERR_PARAM : byte = $41;    // hibás paraméter
+	const ERR_NOWIFI : byte = $42;   // a TVCnet-nek nincs WiFi kapcsolata
+	const ERR_DNS : byte = $43;      // nem található a gép neve
+	const ERR_CONNECT : byte = $44;  // nem sikerült kapcsolódni
+	const ERR_HTTP : byte = $45;     // HTTP hiba, a státuszkód az adatban van
+	const ERR_LOST : byte = $46;     // megszakadt a kapcsolat vagy időtúllépés
+	// 40h-tól felfelé minden kód hiba: "if (status >= TVCnet::FIRST_ERROR)".
+	const FIRST_ERROR : byte = $40;
+	// Nem a TVCnet-től jön: 8 próba után sem jött jó válasz (nincs modul,
+	// rossz aljzat, vagy túl sok a zaj a választott sebességen).
+	const NO_REPLY : byte = $FF;
+
+	// ----------------------------------------------------------------
+	// Parancskódok (PROTOKOLL.md, "Parancsok")
+	// ----------------------------------------------------------------
+	const CMD_PING : byte = $01;
+	const CMD_ECHO : byte = $02;
+	const CMD_STATUS : byte = $03;
+	const CMD_WIFI : byte = $04;
+	const CMD_GET : byte = $10;
+	const CMD_NEXT : byte = $11;
+	const CMD_CLOSE : byte = $12;
+	const CMD_OPEN : byte = $20;
+	const CMD_SEND : byte = $21;
+	const CMD_LISTEN : byte = $22;    // a 3-as protokoll verziótól
+	const CMD_TERM : byte = $30;
+
+	// A LISTEN alapportja (port nélkül vagy 0-val ezen vár a TVCnet).
+	const DEFAULT_LISTEN_PORT : integer = 6464;
+
+	// ----------------------------------------------------------------
+	// Vonali sebességek (PROTOKOLL.md, "Sebességmódok"). A TVCnet minden
+	// kérésből felismeri a sebességet, és ugyanazon válaszol, ezért csak a
+	// TVC-nek kell választania. Hogy egy gépen melyik megy biztosan, azt a
+	// TVCnet repó BENCH programja mutatja meg (az 5-ös pontja).
+	// ----------------------------------------------------------------
+	const SPEED_SLOW : byte = 0;    // ki 2400 baud, vissza T = 250 us
+	const SPEED_MEDIUM : byte = 1;  // ki 9384 baud, vissza T = 100 us
+	const SPEED_FAST : byte = 2;    // ki 18064 baud, vissza T = 50 us
+
+	// A következő kérések sebessége: SPEED_SLOW, SPEED_MEDIUM vagy SPEED_FAST.
+	Speed : byte = 0;
+
+	// A Cmd() paraméterei; a "global" paraméter maga ez a változó.
+	CmdCode : byte = 0;
+	CmdData : pointer;
+	CmdLen : byte = 0;
+
+	// Minden Cmd() után: a válasz adatának hossza, mutató az adatra, és hogy
+	// hányszor kellett újraküldeni a kérést (0-8).
+	ReplyLen : byte = 0;
+	Reply : pointer;
+	Retries : byte = 0;
+
+	// Sikeres Ping() után: a TVCnet protokoll verziója.
+	Version : byte = 0;
+
+	// Belső: be voltak-e kapcsolva a megszakítások a Cmd() hívásakor (1) vagy nem (0).
+	intWasOn : byte = 0;
+
+	// ----------------------------------------------------------------
+	// Status() után (PROTOKOLL.md, "WiFi beállítása: WIFI, STATUS")
+	// ----------------------------------------------------------------
+	WifiOn : byte = 0;            // 1: a TVCnet csatlakozott a WiFi-hez
+	Ip : array[4] of byte;        // az IPv4 címe, pl. 192, 168, 0, 10
+	JobState : byte = 0;          // a futó feladat állapota (NONE, BUSY, OK, DATA, LAST vagy hiba)
+	TotalLen : array[4] of byte;  // a letöltés teljes hossza, alsó byte először; FFh FFh FFh FFh: nem ismert
+
+	// ERR_HTTP után a szerver HTTP státuszkódja, pl. 404.
+	HttpStatus : integer = 0;
+
+	// ----------------------------------------------------------------
+	// A kényelmi réteg (L3) saját állapotai: nem a TVCnet-től jönnek
+	// ----------------------------------------------------------------
+	const TIMEOUT : byte = $FD;   // a WaitNext() türelme elfogyott
+	const ABORTED : byte = $FE;   // a felhasználó megnyomta az ESC-et
+
+	// A WaitNext() legfeljebb ennyiszer kérdez rá BUSY után. Két kérdés között
+	// 20 ms szünet van, és maga a kérdés is tart egy ideig (a 2. sebességen
+	// kb. 10 ms, a 0.-n kb. 35 ms), így a 600 kb. 20-35 másodperc.
+	WaitTries : integer = 600;
+
+	// Az olvasó (ReadBegin, ReadByte) állapota
+	ReadEof : byte = 0;           // 1: nincs több adat
+	ReadStatus : byte = 0;        // az utolsó NEXT állapota (DATA, LAST, hiba, TIMEOUT, ABORTED)
+	rxBuf : array[256] of byte;   // a legutóbbi darab
+	rxLen : byte = 0;
+	rxPos : byte = 0;
+
+	// GetToMem() után: ennyi byte került a memóriába.
+	GotLen : integer = 0;
+
+	// Belső munkaterület a kérések összerakásához (WIFI, NEXT)
+	work : array[256] of byte;
+
+
+/**
+Kiküld egy kérést a TVCnet-nek, és megvárja a válaszát.<br/>
+<ul>
+<li>CmdCode: a parancs (CMD_...)</li>
+<li>CmdData: mutató a kérés adatára (bármi lehet, ha a CmdLen 0)</li>
+<li>CmdLen: az adat hossza, 0-255</li>
+</ul>
+A válasz állapotát adja vissza (OK, BUSY, DATA, ..., 40h-tól hiba), vagy
+NO_REPLY-t, ha 8 próba után sem jött jó válasz. A válasz adata a
+TVCnet::Reply címen van, TVCnet::ReplyLen byte hosszan. A következő hívásig
+marad ott, ha később is kell, másold ki.<br/>
+<br/>
+Példa: status := TVCnet::Cmd(TVCnet::CMD_PING, 0, 0);
+**/
+function Cmd(CmdCode : global byte; CmdData : global pointer; CmdLen : global byte) : byte;
+begin
+	asm("
+	; --- Be voltak-e kapcsolva a megszakítások -----------------------------
+	; Az LD A,I a P/V jelzőbe másolja az IFF2 megszakítás flip-flopot (PE = be).
+	; NMOS Z80-on, ha éppen az LD A,I alatt fogad el megszakítást, tévesen
+	; 'ki'-t olvas, ezért mielőtt a 'ki'-t elhinnénk, még egyszer meg kell nézni.
+	ld a,i                  ;keep
+	jp pe,tn_glue_on
+	ld a,i                  ;keep
+	jp pe,tn_glue_on
+	xor a
+	jr tn_glue_save
+tn_glue_on:
+	ld a,1                  ;keep
+tn_glue_save:
+	ld [TVCnet_intWasOn],a  ;keep
+	di
+
+	; --- A kérés -----------------------------------------------------------
+	ld a,[TVCnet_Speed]     ;keep
+	ld (tn_speed),a         ;keep
+	ld a,[TVCnet_CmdLen]    ;keep
+	ld b,a                  ;keep
+	ld hl,[TVCnet_CmdData]  ;keep
+	ld a,[TVCnet_CmdCode]   ;keep
+	call tn_cmd             ; A = állapot, CY = 8 próba után sincs jó válasz
+	jr nc,tn_glue_got
+	ld a,$FF                ;keep; NO_REPLY
+tn_glue_got:
+	ld c,a                  ;keep; az állapot a C-ben marad
+
+	; --- Eredmények a Pascal oldalnak ------------------------------------
+	ld a,(tn_reply)         ;keep; a válaszkeret eleje: LEN, CTRL, utána az adat
+	ld [TVCnet_ReplyLen],a  ;keep
+	ld hl,tn_reply          ;keep
+	inc hl
+	inc hl
+	ld [TVCnet_Reply],hl    ;keep
+	ld a,(tn_tries)         ;keep; a 8 próbából ennyi maradt
+	ld b,a                  ;keep
+	ld a,8                  ;keep
+	sub b
+	ld [TVCnet_Retries],a   ;keep
+
+	; --- Megszakítások vissza, ha be voltak kapcsolva --------------------
+	ld a,[TVCnet_intWasOn]  ;keep
+	or a
+	jr z,tn_glue_di
+	ei
+tn_glue_di:
+	ld a,c                  ;keep; a függvény eredménye az A-ban
+	jp tn_end
+
+
+; ===========================================================================
+; L0: a vonal. A tvc/tvcnet.inc átirata (TVCnet repó, 8b0cc0a commit).
+; Innen a tn_end-ig minden byte-ot összevet a tests/compare_l0.sh a
+; sjasmplus-szal fordított eredetivel, így az időzítés ugyanaz.
+; Eltérések az eredeti forrástól, egyik sem időzített ciklusban:
+; - a sjasmplus helyi címkéi (.again) és moduljai (tn_sync.w0) sima címkék
+;   lettek (tn_cmd_again, tn_sync_w0), a két makró ki van fejtve;
+; - a tn_setup helyenként egy-egy írással állítja be a vevő ablakait, nem
+;   címtáblázatot jár be (a TRSE assemblere a 'dw label+1' és a
+;   'label-label' kifejezést hibásan fordítja);
+; - minden 'ld' után ';keep' áll, a TRSE optimalizálója ellen (lásd fent).
+; ===========================================================================
+
+TN_PORT05 equ $0B12             ; a 05h port ROM-beli másolata
+
+; tn_cmd: A = parancskód, HL = adat, B = a hossza (0-255), a megszakítás tiltva.
+; Ki: A = állapot, CY = 8 próba után sincs jó válasz; a válasz a tn_reply-ban
+; (LEN, CTRL, adat, CHK). Jó válasz után átbillenti a váltakozó bitet.
+tn_cmd:
+        ld (tn_code),a          ;keep
+        ld (tn_data),hl         ;keep
+        ld a,b                  ;keep
+        ld (tn_len),a           ;keep
+        call tn_setup
+        ld a,8                  ;keep
+        ld (tn_tries),a         ;keep
+tn_cmd_again:
+        ld a,(tn_bit)           ;keep
+        ld c,a                  ;keep
+        ld a,(tn_code)          ;keep
+        or c
+        ld (tn_ctrl),a          ;keep
+        call tn_send
+        call tn_recv
+        ld a,(tn_timeout)       ;keep
+        or a
+        jr nz,tn_cmd_retry
+        ld hl,tn_ctrl           ;keep
+        ld a,(tn_reply+1)       ;keep
+        xor (hl)
+        and $80
+        jr nz,tn_cmd_retry      ; egy másik kérés válasza
+        ld a,(tn_bit)           ;keep
+        xor $80
+        ld (tn_bit),a           ;keep
+        ld a,(tn_reply+1)       ;keep
+        and $7F
+        ret                     ; és törli a CY-t
+tn_cmd_retry:
+        ld hl,tn_tries          ;keep
+        dec (hl)
+        jr z,tn_cmd_fail
+        call tn_quiet           ; a válasz maradéka lemegy, a TVCnet a következő kérést újnak látja
+        jr tn_cmd_again         ; ugyanaz a bit: a TVCnet megismétli a válaszát
+tn_cmd_fail:
+        scf
+        ret
+
+; Vár, amíg a magnó bemeneten 10 ms-ig nincs él, vagy lement 4000 él
+tn_quiet:
+        ld c,$20                ;keep
+        ld de,4000              ;keep
+tn_quiet_new:
+        in a,($59)
+        and c
+        ld b,a                  ;keep
+        ld hl,601               ;keep; egy figyelés 52 T
+tn_quiet_l:
+        in a,($59)
+        and c
+        cp b
+        jr nz,tn_quiet_edge
+        dec hl
+        ld a,h                  ;keep
+        or l
+        jr nz,tn_quiet_l
+        ret
+tn_quiet_edge:
+        dec de
+        ld a,d                  ;keep
+        or e
+        jr nz,tn_quiet_new
+        ret
+
+; A tn_speed szerinti időzítést beírja a kódba: a tn_byte bitidejét és a
+; vevő figyeléseinek számát (1. ablak: rövid félperiódus, 2. ablak: hosszú).
+; Ez önmódosító kód: az írások a lenti 'ld h,n' / 'ld b,n' utasítások
+; operandus byte-ját írják át.
+tn_setup:
+        ld a,(tn_speed)         ;keep
+        cp 3
+        jr c,tn_setup_ok
+        xor a
+tn_setup_ok:
+        ld c,a                  ;keep
+        ld b,0                  ;keep
+        ld hl,tn_bitn           ;keep
+        add hl,bc
+        ld a,(hl)               ;keep
+        ld (tn_byte_delay+1),a  ;keep
+        ld hl,tn_win1           ;keep
+        add hl,bc
+        ld a,(hl)               ;keep
+        ld (tn_recv_win+1),a    ;keep
+        ld (tn_sync_j0+1),a     ;keep
+        ld (tn_sync_j1+1),a     ;keep
+        ld (tn_hdr_j0+1),a      ;keep
+        ld (tn_hdr_j1+1),a      ;keep
+        ld (tn_body_j0+1),a     ;keep
+        ld (tn_body_j1+1),a     ;keep
+        ld hl,tn_win2           ;keep
+        add hl,bc
+        ld a,(hl)               ;keep
+        ld (tn_sync_n0+1),a     ;keep
+        ld (tn_sync_n1+1),a     ;keep
+        ld (tn_hdr_n0+1),a      ;keep
+        ld (tn_hdr_n1+1),a      ;keep
+        ld (tn_body_n0+1),a     ;keep
+        ld (tn_body_n1+1),a     ;keep
+        ret
+
+; A kérés a tn_ctrl, tn_len, tn_data alapján
+tn_send:
+        ld a,(tn_len)           ;keep
+        ld b,a                  ;keep
+        ld c,a                  ;keep
+        ld a,(tn_ctrl)          ;keep
+        add a,c
+        ld c,a                  ;keep; ellenőrzőösszeg: LEN + CTRL + adat
+        ld hl,(tn_data)         ;keep
+        ld a,b                  ;keep
+        or a
+        jr z,tn_send_sum
+tn_send_s:
+        ld a,(hl)               ;keep
+        add a,c
+        ld c,a                  ;keep
+        inc hl
+        djnz tn_send_s
+tn_send_sum:
+        ld a,c                  ;keep
+        ld (tn_chk),a           ;keep
+        ld a,(tn_speed)         ;keep
+        or a
+        jr z,tn_send_sync
+        ld a,$A5                ;keep; ezen állítja át a TVCnet az UART-ját, és elveszíti
+        call tn_byte
+        ld b,4                  ;keep
+tn_send_gap:
+        call tn_byte_delay
+        djnz tn_send_gap
+tn_send_sync:
+        ld a,$A5                ;keep
+        call tn_byte
+        ld a,(tn_len)           ;keep
+        call tn_byte
+        ld a,(tn_ctrl)          ;keep
+        call tn_byte
+        ld a,(tn_len)           ;keep
+        or a
+        jr z,tn_send_chk
+        ld b,a                  ;keep
+        ld hl,(tn_data)         ;keep
+tn_send_d:
+        ld a,(hl)               ;keep
+        inc hl
+        push bc
+        push hl
+        call tn_byte
+        pop hl
+        pop bc
+        djnz tn_send_d
+tn_send_chk:
+        ld a,(tn_chk)           ;keep
+        jp tn_byte
+
+; Egy 8N1 karakter a motor vonalon: az 1-es bit lehúzza a vonalat, ezért a
+; start bit 1, a stop bit 0. Egy adatbit 77 + 16 * (a késleltetés értéke) T.
+tn_byte:
+        ld c,a                  ;keep
+        ld a,(TN_PORT05)        ;keep
+        and $3F
+        ld d,a                  ;keep; vonal magas
+        or $40
+        ld e,a                  ;keep; vonal alacsony
+        ld a,e                  ;keep
+        out ($05),a             ; start bit
+        call tn_byte_delay
+        ld b,8                  ;keep
+tn_byte_bit:
+        rr c
+        ld a,d                  ;keep
+        jr c,tn_byte_one
+        ld a,e                  ;keep
+tn_byte_one:
+        out ($05),a
+        call tn_byte_delay
+        djnz tn_byte_bit
+        ld a,d                  ;keep
+        out ($05),a             ; stop bit
+tn_byte_delay:
+        ld h,77                 ;keep; a tn_setup állítja be
+tn_byte_l:
+        dec h
+        jr nz,tn_byte_l
+        ret
+
+; Egy válaszkeret az 59h b5-ről a tn_reply-ba (LEN, CTRL, adat, CHK); tn_timeout:
+; 0 jó, 1 nincs válasz, 2 elveszett él, 3 rossz összeg. Minden félperiódus
+; egy bit, T = 1, 2T = 0. Egy figyelés 35 T; az élről induló 77 T-s út után
+; az 1. ablak (rövid) az első tn_win1 figyelés, a 2. ablak (hosszú) a
+; következő tn_win2 figyelés; ha egyikben sem jön él, vége a keretnek. Az
+; FFh 6Ah jelölő előtt elvesztett él után elölről kezdi (a bemenet az előtag
+; alatt áll be), legfeljebb 256-szor.
+tn_recv:
+        xor a
+        ld (tn_timeout),a       ;keep
+        ld (tn_hunts),a         ;keep
+        ld hl,tn_reply          ;keep
+        ld c,$20                ;keep
+tn_recv_hunt:
+        in a,($59)
+        and c
+        ld b,a                  ;keep
+        ld de,0                 ;keep
+tn_recv_w0:
+        in a,($59)
+        and c
+        cp b
+        jr nz,tn_recv_first
+        dec de
+        ld a,d                  ;keep
+        or e
+        jr nz,tn_recv_w0
+        ld a,1                  ;keep
+        ld (tn_timeout),a       ;keep
+        ret
+tn_recv_first:
+        ld de,0                 ;keep; a szinkron léptetőregiszter
+tn_recv_win:
+        ld b,0                  ;keep
+        or a
+        jp z,tn_sync_w0
+        jp tn_sync_w1
+
+; Az előtag egyesei, utána FFh 6Ah (a legújabb bitek a D-ben, az előző byte az E-ben).
+; Mindegyik blokk az eredeti 'TN_POLL' makrója: az 1. ablak az élt figyeli
+; (rövid félperiódus, 1-es bit), a 2. ablak is (hosszú félperiódus, 0-s bit).
+; A w0/s0/l0 felfutó élre vár (nz), a w1/s1/l1 lefutóra (z).
+tn_sync_w0:
+        in a,($59)
+        and c
+        jr nz,tn_sync_s0
+        djnz tn_sync_w0
+tn_sync_n0:
+        ld b,0                  ;keep
+tn_sync_x0:
+        in a,($59)
+        and c
+        jr nz,tn_sync_l0
+        djnz tn_sync_x0
+        jp tn_rehunt
+tn_sync_s0:
+        scf
+tn_sync_l0:
+        rr d
+        rr e
+tn_sync_j0:
+        ld b,0                  ;keep
+        ld a,d                  ;keep
+        cp $6A
+        jp nz,tn_sync_w1
+        ld a,e                  ;keep
+        inc a
+        jp nz,tn_sync_w1
+        ld de,$8002             ;keep; D: üres byte a végjelével, E: a LEN és a CTRL
+        dec b                   ; ez az út egy figyeléssel hosszabb
+        jp tn_hdr_w1
+tn_sync_w1:
+        in a,($59)
+        and c
+        jr z,tn_sync_s1
+        djnz tn_sync_w1
+tn_sync_n1:
+        ld b,0                  ;keep
+tn_sync_x1:
+        in a,($59)
+        and c
+        jr z,tn_sync_l1
+        djnz tn_sync_x1
+        jp tn_rehunt
+tn_sync_s1:
+        scf
+tn_sync_l1:
+        rr d
+        rr e
+tn_sync_j1:
+        ld b,0                  ;keep
+        ld a,d                  ;keep
+        cp $6A
+        jp nz,tn_sync_w0
+        ld a,e                  ;keep
+        inc a
+        jp nz,tn_sync_w0
+        ld de,$8002             ;keep
+        dec b
+        jp tn_hdr_w0
+
+; Byte-ok a (HL)-be: a D-ben lévő végjel nyolc bit után a CY-be esik; az E
+; számolja a hátralévő byte-okat. A tn_hdr a LEN-t és a CTRL-t olvassa, utána
+; a tn_body jön, ami legfeljebb 256 byte-ot olvas még (a leghosszabb keret
+; adatát és CHK-ját).
+tn_hdr_w0:
+        in a,($59)
+        and c
+        jr nz,tn_hdr_s0
+        djnz tn_hdr_w0
+tn_hdr_n0:
+        ld b,0                  ;keep
+tn_hdr_x0:
+        in a,($59)
+        and c
+        jr nz,tn_hdr_l0
+        djnz tn_hdr_x0
+        jp tn_rend
+tn_hdr_s0:
+        scf
+tn_hdr_l0:
+        rr d
+        ld (hl),d               ;keep
+tn_hdr_j0:
+        ld b,0                  ;keep
+        jr c,tn_hdr_b0
+        ld a,0                  ;keep; ettől lesz az út 77 T
+        jp tn_hdr_w1
+tn_hdr_b0:
+        inc hl
+        ld d,$80                ;keep
+        dec b                   ; ez az út egy figyeléssel hosszabb
+        dec e
+        jp nz,tn_hdr_w1
+        jp tn_body_w1
+tn_hdr_w1:
+        in a,($59)
+        and c
+        jr z,tn_hdr_s1
+        djnz tn_hdr_w1
+tn_hdr_n1:
+        ld b,0                  ;keep
+tn_hdr_x1:
+        in a,($59)
+        and c
+        jr z,tn_hdr_l1
+        djnz tn_hdr_x1
+        jp tn_rend
+tn_hdr_s1:
+        scf
+tn_hdr_l1:
+        rr d
+        ld (hl),d               ;keep
+tn_hdr_j1:
+        ld b,0                  ;keep
+        jr c,tn_hdr_b1
+        ld a,0                  ;keep
+        jp tn_hdr_w0
+tn_hdr_b1:
+        inc hl
+        ld d,$80                ;keep
+        dec b
+        dec e
+        jp nz,tn_hdr_w0
+        jp tn_body_w0
+
+tn_body_w0:
+        in a,($59)
+        and c
+        jr nz,tn_body_s0
+        djnz tn_body_w0
+tn_body_n0:
+        ld b,0                  ;keep
+tn_body_x0:
+        in a,($59)
+        and c
+        jr nz,tn_body_l0
+        djnz tn_body_x0
+        jp tn_rend
+tn_body_s0:
+        scf
+tn_body_l0:
+        rr d
+        ld (hl),d               ;keep
+tn_body_j0:
+        ld b,0                  ;keep
+        jr c,tn_body_b0
+        ld a,0                  ;keep
+        jp tn_body_w1
+tn_body_b0:
+        inc hl
+        ld d,$80                ;keep
+        dec b
+        dec e
+        jp nz,tn_body_w1
+        jp tn_rend
+tn_body_w1:
+        in a,($59)
+        and c
+        jr z,tn_body_s1
+        djnz tn_body_w1
+tn_body_n1:
+        ld b,0                  ;keep
+tn_body_x1:
+        in a,($59)
+        and c
+        jr z,tn_body_l1
+        djnz tn_body_x1
+        jp tn_rend
+tn_body_s1:
+        scf
+tn_body_l1:
+        rr d
+        ld (hl),d               ;keep
+tn_body_j1:
+        ld b,0                  ;keep
+        jr c,tn_body_b1
+        ld a,0                  ;keep
+        jp tn_body_w0
+tn_body_b1:
+        inc hl
+        ld d,$80                ;keep
+        dec b
+        dec e
+        jp nz,tn_body_w0
+        jp tn_rend
+
+tn_rehunt:
+        ld hl,tn_hunts          ;keep
+        dec (hl)
+        jr z,tn_rlost
+        ld hl,tn_reply          ;keep
+        jp tn_recv_hunt
+
+tn_rlost:
+        ld a,2                  ;keep
+        ld (tn_timeout),a       ;keep
+        ret
+
+; A vonal elcsendesedett, vagy megjött a leghosszabb keret: a HL az utolsó teljes byte után áll
+tn_rend:
+        ld de,tn_reply          ;keep
+        or a
+        sbc hl,de
+        ld a,(tn_reply)         ;keep
+        ld e,a                  ;keep
+        ld d,0                  ;keep
+        inc de
+        inc de
+        inc de
+        or a
+        sbc hl,de
+        jr nz,tn_rlost          ; nem LEN + 3 byte
+        ld hl,tn_reply          ;keep
+        ld a,(hl)               ;keep
+        ld b,a                  ;keep
+        inc hl
+        add a,(hl)              ; LEN + CTRL
+        inc hl
+        inc b
+        dec b
+        jr z,tn_rend_chk
+tn_rend_sum:
+        add a,(hl)
+        inc hl
+        djnz tn_rend_sum
+tn_rend_chk:
+        cp (hl)
+        ret z
+        ld a,3                  ;keep
+        ld (tn_timeout),a       ;keep
+        ret
+
+; Sebességenként: a tn_byte késleltetése, a vevő 1. és 2. ablakának figyelésszáma
+tn_bitn:    db 77, 16, 6
+tn_win1:    db 32, 12, 5
+tn_win2:    db 45, 18, 9
+
+tn_hunts:   db 0                ; a tn_recv hátralévő újrakezdései
+tn_speed:   db 0                ; 0, 1 vagy 2
+tn_tries:   db 0                ; a tn_cmd után: 8 - az újraküldött kérések száma
+tn_bit:     db 0                ; a következő kérés váltakozó bitje
+tn_code:    db 0
+tn_ctrl:    db 0
+tn_len:     db 0
+tn_chk:     db 0
+tn_data:    dw 0
+tn_timeout: db 0
+tn_reply:   ds 260
+tn_end:
+	");
+end;
+
+
+/**
+PING: ott van-e a TVCnet? OK-t ad (és beállítja a TVCnet::Version-t), vagy
+hibát / NO_REPLY-t. Minden program elején küldj egyet: ez a váltakozó bitet
+is összehangolja a TVCnet-tel (PROTOKOLL.md, "Váltakozó bit").<br/>
+<br/>
+Példa: if (TVCnet::Ping() <> TVCnet::OK) then ... nincs TVCnet ...
+**/
+function Ping() : byte;
+var
+	status : byte;
+begin
+	status := Cmd(CMD_PING, 0, 0);
+	if (status = OK) then
+	begin
+		if (ReplyLen <> 0) then
+			Version := Reply[0];
+	end;
+	Ping := status;
+end;
+
+
+/**
+ECHO: a TVCnet ugyanazokat a byte-okat küldi vissza. A vonal teszteléséhez.<br/>
+A visszajött byte-ok a TVCnet::Reply címen vannak, TVCnet::ReplyLen hosszan.<br/>
+<br/>
+Példa: status := TVCnet::Echo(#szoveg, 5);
+**/
+function Echo(EchoData : pointer; EchoLen : byte) : byte;
+begin
+	Echo := Cmd(CMD_ECHO, EchoData, EchoLen);
+end;
+
+
+/**
+Egy 0-val lezárt szöveg hossza (legfeljebb 255).<br/>
+A TRSE a szöveg konstansokat ("...") 0-val lezárva tárolja.<br/>
+<br/>
+Példa: n := TVCnet::StrLen("http://example.com/");
+**/
+function StrLen(Str : pointer) : byte;
+var
+	n : byte;
+begin
+	n := 0;
+	while ((Str[n] <> 0) and (n < 255)) do
+		inc(n);
+	StrLen := n;
+end;
+
+
+/**
+Belső: Len byte másolása Src-ből Dst-be (Len = 0-nál nem csinál semmit).
+**/
+procedure copyBytes(cpSrc, cpDst : pointer; cpLen : byte);
+begin
+	if (cpLen <> 0) then
+	begin
+		asm("
+		ld hl,[localVariable_TVCnet_copyBytes_TVCnet_cpSrc]   ;keep
+		ld de,[localVariable_TVCnet_copyBytes_TVCnet_cpDst]   ;keep
+		ld a,[localVariable_TVCnet_copyBytes_TVCnet_cpLen]    ;keep
+		ld c,a                  ;keep
+		ld b,0                  ;keep
+		ldir
+		");
+	end;
+end;
+
+
+/**
+STATUS: lekérdezi a TVCnet állapotát.<br/>
+OK esetén kitölti a TVCnet::WifiOn, TVCnet::Ip, TVCnet::JobState és
+TVCnet::TotalLen változót.<br/>
+<br/>
+Példa: if (TVCnet::Status() = TVCnet::OK) then if (TVCnet::WifiOn = 0) then ... nincs WiFi ...
+**/
+function Status() : byte;
+var
+	st : byte;
+begin
+	st := Cmd(CMD_STATUS, 0, 0);
+	if ((st = OK) and (ReplyLen >= 10)) then
+	begin
+		WifiOn := Reply[0];
+		Ip[0] := Reply[1];
+		Ip[1] := Reply[2];
+		Ip[2] := Reply[3];
+		Ip[3] := Reply[4];
+		JobState := Reply[5];
+		TotalLen[0] := Reply[6];
+		TotalLen[1] := Reply[7];
+		TotalLen[2] := Reply[8];
+		TotalLen[3] := Reply[9];
+	end;
+	Status := st;
+end;
+
+
+/**
+WIFI: csatlakozás egy WiFi hálózathoz. A TVCnet csak sikeres csatlakozás
+után menti el. A csatlakozás eltart egy ideig, az eredményét a Status()
+WifiOn értéke mutatja.<br/>
+<ul>
+<li>Ssid: a hálózat neve (0-val lezárt szöveg; vessző nem lehet benne)</li>
+<li>Pass: a jelszó (0-val lezárt szöveg)</li>
+</ul>
+A kettő együtt legfeljebb 254 karakter lehet.<br/>
+<br/>
+Példa: st := TVCnet::Wifi("Otthon", "titkos123");
+**/
+function Wifi(Ssid, Pass : pointer) : byte;
+var
+	n, i : byte;
+begin
+	// A kérés adata: "név,jelszó", lezáró byte nélkül (a hosszt a keret adja).
+	n := 0;
+	i := 0;
+	while ((Ssid[i] <> 0) and (n < 254)) do
+	begin
+		work[n] := Ssid[i];
+		inc(n);
+		inc(i);
+	end;
+	work[n] := $2C;    // vessző
+	inc(n);
+	i := 0;
+	while ((Pass[i] <> 0) and (n < 255)) do
+	begin
+		work[n] := Pass[i];
+		inc(n);
+		inc(i);
+	end;
+	Wifi := Cmd(CMD_WIFI, #work, n);
+end;
+
+
+/**
+GET: elindít egy letöltést. Az OK csak annyit jelent, hogy elindult; a
+tartalmat a Next() (vagy a WaitNext(), ReadByte()) hozza darabonként.<br/>
+<ul>
+<li>Url: "http://..." vagy "https://..." cím, vagy egy könyvjelző neve a
+TVCnet weboldaláról (0-val lezárt szöveg)</li>
+</ul>
+Példa: st := TVCnet::Get("http://example.com/");
+**/
+function Get(Url : pointer) : byte;
+begin
+	Get := Cmd(CMD_GET, Url, StrLen(Url));
+end;
+
+
+/**
+NEXT: a futó feladat (GET vagy TCP kapcsolat) következő darabja.<br/>
+<ul>
+<li>Max: legfeljebb ennyi byte jöjjön (1-255), 0: amennyi belefér (255)</li>
+</ul>
+A válasz:
+<ul>
+<li>BUSY: még nincs adat, kérdezd újra kicsit később</li>
+<li>DATA: egy darab a TVCnet::Reply címen, TVCnet::ReplyLen hosszan; jön még</li>
+<li>LAST: az utolsó darab (lehet üres is)</li>
+<li>NONE: nincs futó feladat</li>
+<li>hiba; ERR_HTTP esetén a TVCnet::HttpStatus a szerver státuszkódja</li>
+</ul>
+**/
+function Next(Max : byte) : byte;
+var
+	st : byte;
+begin
+	if (Max = 0) then
+		st := Cmd(CMD_NEXT, 0, 0)
+	else
+	begin
+		work[0] := Max;
+		st := Cmd(CMD_NEXT, #work, 1);
+	end;
+	if ((st = ERR_HTTP) and (ReplyLen >= 2)) then
+	begin
+		// Két byte, alsó byte először (pl. 94h 01h = 404). A szorzást már
+		// integer változóval végezzük, mert két byte szorzata byte maradna.
+		HttpStatus := Reply[1];
+		HttpStatus := HttpStatus * 256 + Reply[0];
+	end;
+	Next := st;
+end;
+
+
+/**
+CLOSE: lezárja a futó feladatot (félbeszakítja a letöltést, bontja a TCP kapcsolatot).
+**/
+function Close() : byte;
+begin
+	Close := Cmd(CMD_CLOSE, 0, 0);
+end;
+
+
+/**
+OPEN: TCP kapcsolat indítása. Az OK csak annyit jelent, hogy elindult; ha
+nem sikerül, azt a következő Next() mondja meg. Utána Send() küld, Next()
+olvas, Close() bont.<br/>
+<ul>
+<li>HostPort: "gép:port", pl. "bbs.example.com:23", vagy egy könyvjelző neve
+(0-val lezárt szöveg)</li>
+</ul>
+Példa: st := TVCnet::Open("bbs.example.com:23");
+**/
+function Open(HostPort : pointer) : byte;
+begin
+	Open := Cmd(CMD_OPEN, HostPort, StrLen(HostPort));
+end;
+
+
+/**
+LISTEN: a TVCnet egy bejövő TCP kapcsolatra vár (a TVC a szerver, pl. egy
+PC-s program kapcsolódik hozzá). Az OK csak annyit jelent, hogy elindult a
+várakozás. Amíg nem jön kliens, a Next() BUSY-t ad; utána minden úgy megy,
+mint az Open() után: Send() küld, Next() olvas, Close() bont. Ha a kliens
+bont, a Next() LAST-ot ad; a következő klienshez újra Listen() kell.
+Egyszerre egy kliens lehet, a többit a TVCnet elutasítja.<br/>
+<ul>
+<li>Port: a TCP port, 0: az alapport (DEFAULT_LISTEN_PORT, 6464)</li>
+</ul>
+A 3-as protokoll verziótól van (TVCnet::Version a Ping() után); a régebbi
+firmware ERR_UNKNOWN-t ad.<br/>
+<br/>
+Példa: st := TVCnet::Listen(0);
+**/
+function Listen(Port : integer) : byte;
+var
+	st : byte;
+begin
+	if (Port = 0) then
+		st := Cmd(CMD_LISTEN, 0, 0)
+	else
+	begin
+		// A port két byte-on, alsó byte először
+		work[0] := lo(Port);
+		work[1] := hi(Port);
+		st := Cmd(CMD_LISTEN, #work, 2);
+	end;
+	Listen := st;
+end;
+
+
+/**
+SEND: adat küldése a TCP kapcsolaton. Kapcsolódás közben is mehet, a TVCnet
+sorba teszi (legfeljebb 4096 byte-ot).<br/>
+A válasz: OK; BUSY: tele a sor, küldd újra később; NONE: nincs TCP kapcsolat.
+**/
+function Send(SendData : pointer; SendLen : byte) : byte;
+begin
+	Send := Cmd(CMD_SEND, SendData, SendLen);
+end;
+
+
+/**
+TERM: a TVCnet Hayes modemje (AT parancsok). A TermData-ban az megy, amit a
+felhasználó begépelt (lehet üres is: TermLen = 0); a válasz adatában az jön,
+amit a képernyőre kell írni.<br/>
+A válasz állapota a modem módja: OK = parancsmód, BUSY = tárcsáz,
+DATA = online (TCP kapcsolat vagy AT&G letöltés).<br/>
+<br/>
+Példa: st := TVCnet::Term(#sor, n);
+**/
+function Term(TermData : pointer; TermLen : byte) : byte;
+begin
+	Term := Cmd(CMD_TERM, TermData, TermLen);
+end;
+
+
+/**
+Le van-e nyomva az ESC (1) vagy nem (0). Közvetlenül a billentyűzetet
+olvassa (7. sor, 3. bit, a lenyomott gomb 0), így tiltott megszakítással
+és az operációs rendszer nélkül is működik.
+**/
+function EscPressed() : byte;
+begin
+	asm("
+	; A 03h port alsó 4 bitje a billentyűzet sorát választja, a felső kettő a
+	; bővítő kártya lapozása: ezeket a ROM másolatából (0B11h) megtartjuk.
+	; A megszakítás állapotát ugyanúgy jegyezzük meg, mint a Cmd()-ben: az
+	; operációs rendszer megszakítása is a 03h portot írja, közben ne jöjjön.
+	ld b,0                  ;keep
+	ld a,i                  ;keep
+	jp pe,tn_esc_on
+	ld a,i                  ;keep
+	jp po,tn_esc_off
+tn_esc_on:
+	inc b                   ; B = 1: be voltak kapcsolva
+tn_esc_off:
+	di
+	ld a,($0B11)            ;keep
+	and $F0
+	or 7                    ; 7. sor: itt van az ESC és a CTRL
+	out ($03),a
+	in a,($58)              ; az oszlopok: a lenyomott gomb 0
+	ld c,a                  ;keep
+	ld a,($0B11)            ;keep
+	out ($03),a             ; a sorválasztás vissza
+	ld a,b                  ;keep
+	or a
+	jr z,tn_esc_di
+	ei
+tn_esc_di:
+	ld a,c                  ;keep
+	and $08                 ; 3. bit: ESC
+	ld a,0                  ;keep; az 'ld' nem változtatja a jelzőbiteket
+	jr nz,tn_esc_up
+	inc a                   ; le van nyomva: 1
+tn_esc_up:
+	");
+end;
+
+
+/**
+Kb. 20 ms várakozás egy számláló ciklussal. Nem használja a megszakítást és
+az operációs rendszert, így tiltott megszakítással is működik.
+**/
+procedure Pause20ms();
+begin
+	asm("
+	; Egy kör 26 órajel (dec bc: 6, ld a,b: 4, or c: 4, jr nz: 12);
+	; 2404 kör kb. 62 500 órajel, 3,125 MHz-en 20 ms.
+	ld bc,2404              ;keep
+tn_pause_l:
+	dec bc
+	ld a,b                  ;keep
+	or c
+	jr nz,tn_pause_l
+	");
+end;
+
+
+/**
+NEXT, amíg BUSY jön: megvárja, amíg adat (vagy a vége, vagy hiba) jön.<br/>
+Közben figyeli az ESC-et (ABORTED), és legfeljebb TVCnet::WaitTries-szor
+kérdez rá (TIMEOUT). Két kérdés között 20 ms-ot pihen, hogy ne terhelje
+feleslegesen a vonalat.<br/>
+<ul>
+<li>Max: mint a Next()-nél (0: 255)</li>
+</ul>
+**/
+function WaitNext(Max : byte) : byte;
+var
+	st : byte;
+	tries : integer;
+begin
+	tries := 0;
+	st := Next(Max);
+	while (st = BUSY) do
+	begin
+		if (EscPressed() = 1) then
+			st := ABORTED
+		else
+		if (tries >= WaitTries) then
+			st := TIMEOUT
+		else
+		begin
+			Pause20ms();
+			inc(tries);
+			st := Next(Max);
+		end;
+	end;
+	WaitNext := st;
+end;
+
+
+/**
+Az olvasó előkészítése egy GET vagy OPEN után. Utána a ReadByte() byte-onként
+adja a tartalmat, a darabokat magától kéri le.
+**/
+procedure ReadBegin();
+begin
+	rxLen := 0;
+	rxPos := 0;
+	ReadEof := 0;
+	ReadStatus := DATA;
+end;
+
+
+/**
+A következő byte a letöltésből vagy a TCP kapcsolatból. Ha nincs több
+(vége, hiba, időtúllépés, ESC), a TVCnet::ReadEof 1 lesz, a
+TVCnet::ReadStatus mondja meg, miért (LAST: rendben véget ért).<br/>
+<br/>
+Példa:<br/>
+TVCnet::Get("http://example.com/");<br/>
+TVCnet::ReadBegin();<br/>
+c := TVCnet::ReadByte();<br/>
+while (TVCnet::ReadEof = 0) do begin ... c ... c := TVCnet::ReadByte(); end;
+**/
+function ReadByte() : byte;
+var
+	st, res : byte;
+begin
+	// (A TRSE-ben a függvény értékét csak egy helyen lehet beállítani, ezért
+	// a 'res' gyűjti, és a végén egyszer adjuk vissza.)
+	res := 0;
+	// Ha elfogyott a darab, és jöhet még, kérjük a következőt (üres darabot is kaphatunk).
+	while ((rxPos = rxLen) and (ReadEof = 0)) do
+	begin
+		if (ReadStatus <> DATA) then
+			ReadEof := 1
+		else
+		begin
+			st := WaitNext(0);
+			ReadStatus := st;
+			if ((st = DATA) or (st = LAST)) then
+			begin
+				copyBytes(Reply, #rxBuf, ReplyLen);
+				rxLen := ReplyLen;
+				rxPos := 0;
+			end
+			else
+				ReadEof := 1;
+		end;
+	end;
+	if (ReadEof = 0) then
+	begin
+		res := rxBuf[rxPos];
+		inc(rxPos);
+	end;
+	ReadByte := res;
+end;
+
+
+/**
+Egy URL tartalmának letöltése a memóriába.<br/>
+<ul>
+<li>Url: a cím vagy könyvjelző (0-val lezárt szöveg)</li>
+<li>Dest: ide kerül a tartalom</li>
+<li>MaxLen: legfeljebb ennyi byte (ha több jönne, a többit eldobja: CLOSE)</li>
+</ul>
+A végén a TVCnet::GotLen a kapott byte-ok száma. A válasz LAST, ha az
+egész tartalom megjött; OK, ha elérte a MaxLen-t; különben a hiba
+(ERR_..., TIMEOUT, ABORTED, NO_REPLY).<br/>
+<br/>
+Példa: st := TVCnet::GetToMem("http://example.com/", $8000, 4096);
+**/
+function GetToMem(Url, Dest : pointer; MaxLen : integer) : byte;
+var
+	st, ask : byte;
+	left : integer;
+begin
+	GotLen := 0;
+	left := MaxLen;
+	st := Get(Url);
+	if (st = OK) then
+	begin
+		st := DATA;
+		while (st = DATA) do
+		begin
+			if (left = 0) then
+			begin
+				Close();
+				st := OK;
+			end
+			else
+			begin
+				// Ne kérjünk többet, mint ami még befér.
+				if (left > 255) then
+					ask := 255
+				else
+					ask := left;
+				st := WaitNext(ask);
+				if ((st = DATA) or (st = LAST)) then
+				begin
+					copyBytes(Reply, Dest, ReplyLen);
+					Dest := Dest + ReplyLen;
+					GotLen := GotLen + ReplyLen;
+					left := left - ReplyLen;
+				end;
+			end;
+		end;
+	end;
+	GetToMem := st;
+end;
+
+end.

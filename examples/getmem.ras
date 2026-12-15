@@ -1,0 +1,126 @@
+program GetMem;
+/*
+  GETMEM példa és mérőprogram: egy URL tartalmának letöltése a memóriába,
+  kiírás nélkül.
+
+  A GET példa minden byte-ot kiír, és a kiírás lassabb, mint maga a
+  letöltés. Ez a program csak a memóriába tölt (a unit GetToMem()
+  függvényével), így a TVCnet -> TVC vonal sebességét lehet vele mérni.
+
+  Bekér egy címet ("http://..." vagy "https://..."), vagy a TVCnet
+  weboldalán felvett könyvjelző nevét; üres sorra a http://example.com/
+  oldalt tölti le. A puffer a program végétől a 7FFFh-ig tart; ami ennél
+  több, azt a program eldobja (a GetToMem ilyenkor lezárja a letöltést).
+
+  Az időt nem a TVC méri: a unit egy kérés alatt tiltja a megszakítást,
+  ezért a TVC órája egy letöltés alatt nem jár rendesen. A pontos idő a
+  TVCnet naplójában van, ezredmásodpercre (a weboldalán, Napló fül, vagy
+  http://<a TVCnet címe>/api/log): a GET sorától az utolsó (END) válasz
+  sorának időbélyegéig. A program a végén kiírja a TVCnet címét és a
+  letöltött byte-ok számát.
+
+  ESC: megszakítás (amíg a TVCnet az adatra vár).
+*/
+@use "../unit/tvcnet"
+@use "console"
+
+var
+	url : array[201] of byte;
+	// A '//' a TRSE szöveg konstansában elveszne, ezért karakterkóddal (47) áll.
+	defaultUrl : string = ("http:", 47, 47, "example.com/");
+	st, n, i : byte;
+	// A puffer: a program végétől (EndBlock19ef címke) 7FFFh-ig. A 8000h
+	// fölött a videó memória van.
+	bufStart : pointer;
+	bufMax : integer = 0;
+
+
+/**
+A TVCnet IP címe (a STATUS adja), pl. 192.168.0.10.
+**/
+procedure printIp();
+begin
+	if (TVCnet::Status() = TVCnet::OK) then
+	begin
+		for i := 0 to 4 do
+		begin
+			if (i <> 0) then
+				Console::PutChar(46);   // '.'
+			Console::PrintNum(TVCnet::Ip[i]);
+		end;
+	end
+	else
+		Console::Print("(ismeretlen)");
+end;
+
+
+begin
+	TVCnet::Speed := TVCnet::SPEED_FAST;   // lásd a PING példában
+
+	asm("
+	ld hl,EndBlock19ef      ;keep
+	ld [bufStart],hl        ;keep
+	ex de,hl
+	ld hl,$8000             ;keep
+	or a
+	sbc hl,de
+	ld [bufMax],hl          ;keep
+	");
+
+	Console::Cls();
+	Console::PrintLn("TVCnet GETMEM (meres)");
+	Console::NewLine();
+
+	if (TVCnet::Ping() <> TVCnet::OK) then
+	begin
+		Console::PrintLn("Nincs valasz a TVCnet-tol.");
+		return();
+	end;
+
+	Console::Print("Puffer: ");
+	Console::PrintNum(bufMax);
+	Console::PrintLn(" byte");
+	Console::PrintLn("Cim vagy konyvjelzo");
+	Console::PrintLn("(ures sor: example.com):");
+	n := Console::ReadLine(#url, 200);
+	if (Console::Escaped = 1) then
+		return();
+
+	Console::PrintLn("Letoltes a memoriaba...");
+	if (n = 0) then
+		st := TVCnet::GetToMem(#defaultUrl, bufStart, bufMax)
+	else
+		st := TVCnet::GetToMem(#url, bufStart, bufMax);
+
+	if (st = TVCnet::LAST) then
+		Console::Print("Kesz: ")
+	else
+	if (st = TVCnet::OK) then
+		Console::Print("A puffer megtelt: ")
+	else
+	if (st = TVCnet::ABORTED) then
+		Console::Print("Megszakitva: ")
+	else
+	if (st = TVCnet::ERR_HTTP) then
+	begin
+		Console::Print("HTTP hiba ");
+		Console::PrintNum(TVCnet::HttpStatus);
+		Console::Print(": ");
+	end
+	else
+	begin
+		Console::Print("Hiba ");
+		Console::PrintNum(st);
+		Console::Print(": ");
+	end;
+	Console::PrintNum(TVCnet::GotLen);
+	Console::PrintLn(" byte");
+	Console::NewLine();
+	Console::PrintLn("Az ido a TVCnet naplojaban:");
+	// A "//" a szöveg konstansban megjegyzésnek számítana: karakterkóddal (47).
+	Console::Print("http:");
+	Console::PutChar(47);
+	Console::PutChar(47);
+	printIp();
+	Console::PrintLn("/api/log");
+end.

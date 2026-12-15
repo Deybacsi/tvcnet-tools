@@ -1,0 +1,1710 @@
+program PCnet;
+/*
+  PCnet TVC: fájlkezelő a PC és a TVC NanoSD kártyája között (a TVC oldal)
+  ========================================================================
+
+  A program a TVCnet-en (WiFi modul a magnó aljzatban) keresztül egy PC-s
+  programnak (PCnet PC) ad hozzáférést a NanoSD IO kártya SD kártyájához:
+  könyvtár listázás, feltöltés, letöltés, törlés, könyvtár létrehozása és
+  törlése, másolás a kártyán belül.
+
+  A beszélgetés (a részletes leírás: docs/PCNET_PROTOKOLL.md):
+
+  - A TVC a TVCnet-et LISTEN-nel a 6464-es TCP portra állítja; a PC oda
+    kapcsolódik. A TCP adatfolyamot a TVC a TVCnet NEXT parancsával olvassa
+    (legfeljebb 255 byte-os darabokban), és SEND-del ír bele.
+  - A PC kérdez, a TVC válaszol, egyszerre egy kérés van úton.
+  - Kérés:  LEN (2 byte) + OP + SEQ + adat
+    Válasz: LEN (2 byte) + OP|80h + SEQ + állapot + adat
+    A LEN a mező után következő byte-ok száma, minden szám alsó byte-tal
+    kezdődik. Egy üzenet több NEXT darabban is jöhet, ezért a program
+    byte-onként rakja össze (lásd feedChunk).
+  - A NanoSD-t a unit/nanosd.tru kezeli közvetlenül a kártya portjain.
+
+  A program felépítése, alulról felfelé:
+
+  - segédrutinok: memória másolás, CRC-16, nevek ellenőrzése;
+  - a képernyő: állapot, utolsó művelet, átvitelnél folyamatjelző;
+  - a válasz összerakása és elküldése (replyBegin, putByte, sendReply);
+  - műveletenként egy eljárás (opHello, opList, opRead, ...);
+  - az üzenetek összerakása a NEXT darabokból (feedChunk);
+  - egy kapcsolat kiszolgálása (serveConnection) és a főprogram.
+
+  A memória (a TRSE TVC programja a 19EFh-n kezdődik):
+
+  - a program és a pufferei (az üzenet és a válasz puffere egyenként kb.
+    1 KB) a fordítás után kb. 19EFh-4E50h (13,5 KB);
+  - a program vége (EndBlock19ef címke) és 7DBFh között a helyi másolás
+    (COPY) puffere (kb. 11,9 KB): ide olvassa be a TVC az egész fájlt,
+    mielőtt kiírja;
+  - 7E00h-7FFFh: a CRC táblázata (2 x 256 byte, induláskor számolja ki).
+    A BASIC ezt a területet a program futása alatt nem használja, a
+    szövegváltozói a 19EFh alatt vannak [kipróbálva freeTVC-ben].
+  - a 8000h-BFFFh a videó memória, a C000h fölött a ROM van: ezekhez a
+    program nem nyúl.
+
+  A kezelése a TVC-n:
+
+  - Indulás után vár a PC-re, a képernyőn a TVCnet címe és portja.
+  - Átvitel közben (nyitott fájl) az ESC csak az átvitelt szakítja meg; a
+    PC a következő fájlműveletére ABORTED-et kap. Átvitel nélkül az ESC
+    kilép a programból.
+
+  Fordítás: a build.sh-val (a TRSE utólagos optimalizálója nélkül, az
+  okát a build.sh írja le).
+*/
+@use "../../unit/tvcnet"
+@use "../../unit/nanosd"
+@use "../../examples/console"
+
+var
+	// ----------------------------------------------------------------
+	// A PCnet protokoll állandói (docs/PCNET_PROTOKOLL.md)
+	// ----------------------------------------------------------------
+	// A PCnet protokoll verziója (nem azonos a TVCnet protokolljával).
+	const PROTO_VERSION : byte = 1;
+	// A legnagyobb üzenet (a LEN mező értéke). A HELLO válaszában megy a PC-nek.
+	const MAXMSG : integer = 1024;
+	// Egy READ válasz legfeljebb ennyi adatot hoz (MAXMSG - OP, SEQ, állapot).
+	const READ_ROOM : integer = 1021;
+	// Egy LIST válaszban ennyi bejegyzés fér el: 3 + 1 + 59 * 17 + 1 = 1008 <= 1024.
+	const LIST_PAGE : byte = 59;
+	// Ennyi üres NEXT után dobja el a TVC a félig vett üzenetet. Egy kör egy
+	// NEXT (2. sebességen kb. 10 ms) és 20 ms szünet, így kb. 10-15 s.
+	const IDLE_LIMIT : integer = 400;
+
+	// Műveletek (a kérés OP mezője)
+	const OP_HELLO : byte = $01;
+	const OP_BYE : byte = $02;
+	const OP_PWD : byte = $10;
+	const OP_CD : byte = $11;
+	const OP_LIST : byte = $12;
+	const OP_MKDIR : byte = $13;
+	const OP_RMDIR : byte = $14;
+	const OP_DELETE : byte = $15;
+	const OP_READ_OPEN : byte = $20;
+	const OP_READ : byte = $21;
+	const OP_READ_CLOSE : byte = $22;
+	const OP_WRITE_OPEN : byte = $30;
+	const OP_WRITE : byte = $31;
+	const OP_WRITE_CLOSE : byte = $32;
+	const OP_COPY : byte = $40;
+
+	// Állapotkódok (a válasz ST mezője)
+	const ST_OK : byte = $00;
+	const ST_NOT_FOUND : byte = $01;
+	const ST_EXISTS : byte = $02;
+	const ST_NO_SD : byte = $03;
+	const ST_TOO_BIG : byte = $04;
+	const ST_IO_ERROR : byte = $05;
+	const ST_BAD_REQUEST : byte = $06;
+	const ST_NOT_OPEN : byte = $07;
+	const ST_BAD_NAME : byte = $08;
+	const ST_ABORTED : byte = $09;
+
+	// A nyitott fájl állapota
+	const FILE_NONE : byte = 0;
+	const FILE_READ : byte = 1;
+	const FILE_WRITE : byte = 2;
+
+	// Belső jelzés a prepareTarget()-ből: a célfájl már létezik.
+	const TARGET_EXISTS : byte = $FC;
+
+	// A program verziója (a HELLO válaszában és a képernyőn)
+	progVersion : string = "0.1";
+
+	// ----------------------------------------------------------------
+	// Állapot
+	// ----------------------------------------------------------------
+	quit : byte = 0;          // 1: ESC, kilépés
+	connected : byte = 0;     // 1: a PC HELLO-t küldött
+	dropConn : byte = 0;      // 1: a kapcsolatot bontani kell (hibás üzenet, a küldés nem ment)
+	fileMode : byte = 0;      // FILE_NONE, FILE_READ vagy FILE_WRITE
+	abortPending : byte = 0;  // 1: ESC szakította meg az átvitelt, a következő fájlművelet ABORTED-et kap
+	listActive : byte = 0;    // 1: a NanoSD listázás közben van (csak ACK-ot vagy leállítást fogad)
+	havePending : byte = 0;   // 1: a NanoSD::Entry-ben egy még el nem küldött bejegyzés van
+
+	// Az üzenet összerakása (feedChunk)
+	hdrHave : byte = 0;       // a LEN mezőből eddig megjött byte-ok (0-2)
+	hdrLo : byte = 0;
+	msgNeed : integer = 0;    // a LEN értéke: ennyi byte kell még a LEN után
+	msgGot : integer = 0;     // ennyi jött meg belőle
+	msgPtr : pointer;         // ide kerül a következő byte
+	msg : array[1024] of byte;    // OP, SEQ, adat
+	idle : integer = 0;       // üres NEXT-ek száma egy félig vett üzenet közben
+
+	// A legutóbbi NEXT darab saját másolata (a SEND felülírja a TVCnet::Reply-t)
+	chunk : array[256] of byte;
+	chunkLen : byte = 0;
+	chunkPos : byte = 0;
+
+	// A kérés részei (handleMessage)
+	reqOp : byte = 0;
+	reqSeq : byte = 0;
+	reqLen : integer = 0;     // az adat hossza (LEN - 2)
+	rq : pointer;             // az adat eleje a msg-ben
+
+	// A kérés adatának olvasója (takePath és társai)
+	pp : pointer;
+	ppLeft : integer = 0;
+
+	// A válasz: LEN (2), OP|80h, SEQ, ST, adat
+	tx : array[1032] of byte;
+	txp : pointer;            // ide kerül a következő adat byte
+	txLen : integer = 0;      // az adat hossza (ST után)
+
+	// Útvonalak, 0-val lezárva (a NanoSD unit így kéri)
+	pathBuf : array[72] of byte;
+	path2Buf : array[72] of byte;
+	pwdBuf : array[130] of byte;
+	// A WRITE_OPEN mérete (4 byte), a folyamatjelzőhöz és a képernyőhöz
+	sizeBuf : array[4] of byte;
+
+	// CRC-16/XMODEM és memória másolás (assembly), a paraméterek
+	crc : integer = 0;
+	crcPtr : pointer;
+	crcLen : integer = 0;
+	cmSrc : pointer;
+	cmDst : pointer;
+	cmLen : integer = 0;
+
+	// A helyi másolás puffere: a program végétől 7FFFh-ig (main állítja be)
+	copyStart : pointer;
+	copyMax : integer = 0;
+
+	// Folyamatjelző: 24 '#' karakter a teljes méretre
+	progStep : integer = 1;
+	progAcc : integer = 0;
+	progBars : byte = 0;
+
+	// A képernyő "utolsó művelet" sora
+	lastOp : byte = 0;
+	lastSt : byte = 0;
+	lastPath : array[34] of byte;
+
+	mainSt : byte = 0;
+
+	// Ezek a karakterek nem lehetnek egy 8.3-as névben (a '/' és a '.' külön számít):
+	// " * + , : ; < = > ? [ \ ] |
+	badChars : array[14] of byte = (34, 42, 43, 44, 58, 59, 60, 61, 62, 63, 91, 92, 93, 124);
+
+
+// =====================================================================
+// Segédrutinok
+// =====================================================================
+
+/**
+cmLen byte másolása a cmSrc címről a cmDst címre (0 byte-nál nem csinál
+semmit). A két terület nem fedheti át egymást úgy, hogy a cél a forrás
+után van.
+**/
+procedure copyMem();
+begin
+	asm("
+	ld hl,[cmSrc]           ;keep
+	ld de,[cmDst]           ;keep
+	ld bc,[cmLen]           ;keep
+	ld a,b                  ;keep
+	or c
+	jr z,pc_cm_done
+	ldir
+pc_cm_done:
+	");
+end;
+
+
+/**
+A CRC táblázat kiszámolása (induláskor egyszer).<br/>
+CRC-16/XMODEM: polinom 1021h, kezdőérték 0, tükrözés és végső XOR nélkül.
+Bitenként számolva egy byte így megy: a byte a CRC felső byte-jába kerül
+(XOR), aztán nyolcszor: egy bittel balra, és ha a kilépő bit 1 volt, XOR
+1021h. Ez byte-onként kb. 320 órajel.<br/>
+Gyorsabb a táblázattal: a nyolc lépés eredménye csak a (CRC felső byte XOR
+a byte) értéktől függ, ezért mind a 256 esetet előre kiszámoljuk. A
+táblázat két része: 7E00h-7EFFh a felső, 7F00h-7FFFh az alsó byte-ok (így
+a cím felső byte-ja fix, az alsó maga az index).
+**/
+procedure crcInit();
+begin
+	asm("
+	ld c,0                  ;keep; c = az index (0-255)
+pc_ct_index:
+	ld d,c                  ;keep; DE = index * 256
+	ld e,0                  ;keep
+	ld b,8                  ;keep
+pc_ct_bit:
+	sla e                   ; DE balra, a kilépő bit a CY-be
+	rl d
+	jr nc,pc_ct_next
+	ld a,d                  ;keep; XOR 1021h
+	xor $10
+	ld d,a                  ;keep
+	ld a,e                  ;keep
+	xor $21
+	ld e,a                  ;keep
+pc_ct_next:
+	djnz pc_ct_bit
+	ld h,$7E                ;keep
+	ld l,c                  ;keep
+	ld (hl),d               ;keep; a felső byte a 7Exxh-ra
+	inc h
+	ld (hl),e               ;keep; az alsó byte a 7Fxxh-ra
+	inc c
+	jr nz,pc_ct_index
+	");
+end;
+
+
+/**
+A crc változóhoz hozzáveszi a P címen kezdődő N byte-ot, a táblázattal
+(crcInit). Byte-onként: index = CRC felső byte XOR a byte; az új felső byte =
+a régi alsó XOR tábla_felső[index], az új alsó byte = tábla_alsó[index].
+Kb. 100 órajel byte-onként (bitenként kb. 320 volt). A Python
+binascii.crc_hqx(adat, 0) ugyanezt számolja.
+**/
+procedure crcAdd(crcPtr : global pointer; crcLen : global integer);
+begin
+	asm("
+	ld hl,[crcPtr]          ;keep
+	ld bc,[crcLen]          ;keep
+	ld de,[crc]             ;keep; D = felső byte, E = alsó byte
+	ld a,b                  ;keep
+	or c
+	jr z,pc_crc_done
+pc_crc_byte:
+	ld a,(hl)               ;keep
+	inc hl
+	xor d                   ; A = index
+	push hl
+	ld l,a                  ;keep
+	ld h,$7E                ;keep
+	ld a,(hl)               ;keep; tábla_felső[index]
+	xor e
+	ld d,a                  ;keep; új felső byte
+	inc h
+	ld e,(hl)               ;keep; új alsó byte = tábla_alsó[index]
+	pop hl
+	dec bc
+	ld a,b                  ;keep
+	or c
+	jr nz,pc_crc_byte
+	ld [crc],de             ;keep
+pc_crc_done:
+	");
+end;
+
+
+/**
+1, ha a karakter nem lehet egy 8.3-as névben (vezérlőkarakter, szóköz,
+7Fh fölött, vagy a badChars egyike).
+**/
+function isBadChar(Ch : byte) : byte;
+var
+	k, res : byte;
+begin
+	res := 0;
+	if (Ch <= 32) then
+		res := 1;
+	if (Ch >= 127) then
+		res := 1;
+	for k := 0 to 14 do
+		if (badChars[k] = Ch) then
+			res := 1;
+	isBadChar := res;
+end;
+
+
+/**
+Egy útvonal ellenőrzése (0-val lezárt, nagybetűs). ST_OK vagy ST_BAD_NAME.<br/>
+Az útvonal '/'-rel elválasztott részekből áll. Egy rész lehet "." vagy
+"..", vagy egy 8.3-as név: 1-8 karakter, utána legfeljebb egy pont és 1-3
+karakter. A NanoSD legfeljebb 8 szintet kezel.<br/>
+NeedDot = 1: az utolsó résznek kiterjesztése kell legyen. Írásnál ez kell,
+mert a NanoSD a pont nélküli névhez ".CAS"-t tesz, és akkor más fájl jönne
+létre, mint amit a PC kért.
+**/
+function checkPath(P : pointer; NeedDot : byte) : byte;
+var
+	i, ch, compLen, dots, nameLen, extLen, depth, res, done : byte;
+begin
+	res := ST_OK;
+	i := 0;
+	compLen := 0;
+	dots := 0;
+	nameLen := 0;
+	extLen := 0;
+	depth := 0;
+	done := 0;
+	while (done = 0) do
+	begin
+		ch := P[i];
+		if ((ch = 47) or (ch = 0)) then
+		begin
+			// Egy rész vége ('/' vagy a szöveg vége). Az üres rész (a "/" eleje,
+			// vagy a "GAMES/" vége) nem hiba.
+			if (compLen <> 0) then
+			begin
+				if (dots = compLen) then
+				begin
+					// csupa pont: csak a "." és a ".." jó
+					if (compLen > 2) then
+						res := ST_BAD_NAME;
+				end
+				else
+				begin
+					if (dots > 1) then
+						res := ST_BAD_NAME;
+					if (nameLen = 0) then
+						res := ST_BAD_NAME;
+					if (nameLen > 8) then
+						res := ST_BAD_NAME;
+					if (extLen > 3) then
+						res := ST_BAD_NAME;
+					if ((dots = 1) and (extLen = 0)) then
+						res := ST_BAD_NAME;
+					inc(depth);
+				end;
+			end;
+			if (ch = 0) then
+			begin
+				done := 1;
+				// Itt a változókban az utolsó rész adatai vannak.
+				if (NeedDot = 1) then
+					if ((dots <> 1) or (dots = compLen)) then
+						res := ST_BAD_NAME;
+			end
+			else
+			begin
+				compLen := 0;
+				dots := 0;
+				nameLen := 0;
+				extLen := 0;
+			end;
+		end
+		else
+		begin
+			if (isBadChar(ch) = 1) then
+				res := ST_BAD_NAME;
+			inc(compLen);
+			if (ch = 46) then
+				inc(dots)
+			else
+			if (dots = 0) then
+				inc(nameLen)
+			else
+				inc(extLen);
+		end;
+		inc(i);
+	end;
+	if (depth > 8) then
+		res := ST_BAD_NAME;
+	checkPath := res;
+end;
+
+
+/**
+A kérés adatából (pp, ppLeft) a következő szöveg: hossz byte + karakterek.
+A Dst-be kerül nagybetűsítve, 0-val lezárva (legalább 64 byte kell).
+ST_OK, ST_BAD_REQUEST (nem fér bele a kérésbe) vagy ST_BAD_NAME (üres,
+63 karakternél hosszabb, vagy nem 8.3-as).
+**/
+function takePath(Dst : pointer; NeedDot : byte) : byte;
+var
+	n, i, ch, res : byte;
+	need : integer;
+begin
+	res := ST_BAD_REQUEST;
+	if (ppLeft >= 1) then
+	begin
+		n := pp[0];
+		need := n;
+		need := need + 1;
+		if (ppLeft >= need) then
+		begin
+			res := ST_BAD_NAME;
+			if ((n <> 0) and (n <= 63)) then
+			begin
+				for i := 0 to n do
+				begin
+					ch := pp[i + 1];
+					if ((ch >= 97) and (ch <= 122)) then
+						ch := ch - 32;
+					Dst[i] := ch;
+				end;
+				Dst[n] := 0;
+				res := checkPath(Dst, NeedDot);
+			end;
+			pp := pp + need;
+			ppLeft := ppLeft - need;
+		end;
+	end;
+	takePath := res;
+end;
+
+
+/**
+1, ha a 0-val lezárt útvonal ".CAS"-ra végződik.
+**/
+function endsWithCas(P : pointer) : byte;
+var
+	n, res : byte;
+begin
+	res := 0;
+	n := TVCnet::StrLen(P);
+	if (n >= 4) then
+		if ((P[n - 4] = 46) and (P[n - 3] = 67)) then       // ".C"
+			if ((P[n - 2] = 65) and (P[n - 1] = 83)) then   // "AS"
+				res := 1;
+	endsWithCas := res;
+end;
+
+
+// =====================================================================
+// A képernyő
+// =====================================================================
+
+/**
+A TVCnet IP címe (a STATUS adja) és a port, pl. 192.168.0.10:6464. A
+leghosszabb (15 + 5 karakter) is elfér a 32 karakteres sorban.
+**/
+procedure printAddress();
+var
+	k : byte;
+begin
+	for k := 0 to 4 do
+	begin
+		if (k <> 0) then
+			Console::PutChar(46);
+		Console::PrintNum(TVCnet::Ip[k]);
+	end;
+	Console::PutChar(58);
+	Console::PrintNum(TVCnet::DEFAULT_LISTEN_PORT);
+end;
+
+
+/**
+Egy 4 byte-os méret (alsó byte először): 64 KB alatt byte-ban, fölötte KB-ban.
+**/
+procedure printSize(S : pointer);
+var
+	v : integer;
+	part : byte;
+begin
+	if ((S[2] = 0) and (S[3] = 0)) then
+	begin
+		v := S[1];
+		v := v * 256 + S[0];
+		Console::PrintNum(v);
+		Console::Print(" byte");
+	end
+	else
+	begin
+		// a méret / 1024 = (3. byte * 65536 + 2. byte * 256 + 1. byte) / 4
+		// (A TRSE Z80 kódja a tömbelem osztását és a byte osztást egy integer
+		// kifejezésen belül rosszul fordítja, ezért külön sorban, eltolással.)
+		part := S[1] >> 2;
+		v := S[3];
+		v := v * 256 + S[2];
+		v := v * 64 + part;
+		Console::PrintNum(v);
+		Console::Print(" KB");
+	end;
+end;
+
+
+/**
+Egy művelet neve a képernyőn.
+**/
+procedure printOpName(Op : byte);
+begin
+	if (Op = 0) then Console::Print("-");
+	if (Op = OP_HELLO) then Console::Print("PC kapcsolodott");
+	if (Op = OP_BYE) then Console::Print("PC kilepett");
+	if (Op = OP_PWD) then Console::Print("Konyvtar lekerdezese");
+	if (Op = OP_CD) then Console::Print("Konyvtarvaltas");
+	if (Op = OP_LIST) then Console::Print("Listazas");
+	if (Op = OP_MKDIR) then Console::Print("Konyvtar letrehozasa");
+	if (Op = OP_RMDIR) then Console::Print("Konyvtar torlese");
+	if (Op = OP_DELETE) then Console::Print("Torles");
+	if (Op = OP_READ_OPEN) then Console::Print("Letoltes");
+	if (Op = OP_WRITE_OPEN) then Console::Print("Feltoltes");
+	if (Op = OP_COPY) then Console::Print("Masolas");
+end;
+
+
+/**
+A képernyő teteje: a program neve és a TVCnet címe.
+**/
+procedure drawHeader();
+begin
+	Console::Cls();
+	Console::Print("PCnet TVC ");
+	Console::PrintLn(#progVersion);
+	Console::NewLine();
+	Console::Print("TVCnet ");
+	printAddress();
+	Console::NewLine();
+	Console::NewLine();
+end;
+
+
+/**
+Az alap képernyő: vár a PC-re vagy csatlakozva van, és az utolsó művelet.
+**/
+procedure drawScreen();
+begin
+	drawHeader();
+	if (connected = 1) then
+		Console::PrintLn("PC csatlakozva")
+	else
+		Console::PrintLn("Varakozas a PC-re...");
+	Console::NewLine();
+	Console::PrintLn("Utolso muvelet:");
+	printOpName(lastOp);
+	Console::NewLine();
+	if (lastOp <> 0) then
+	begin
+		if (lastPath[0] <> 0) then
+			Console::PrintLn(#lastPath);
+		if (lastSt = ST_OK) then
+			Console::PrintLn("rendben")
+		else
+		if (lastSt = ST_ABORTED) then
+			Console::PrintLn("megszakitva")
+		else
+		begin
+			Console::Print("hiba: ");
+			Console::PrintNum(lastSt);
+			Console::NewLine();
+		end;
+	end;
+	Console::NewLine();
+	Console::PrintLn("Kilepes: ESC");
+end;
+
+
+/**
+Az átvitel képernyője: a művelet, a fájl neve (lastPath) és mérete, a
+figyelmeztetés, és alatta sorban a folyamatjelző '#' karakterei.
+**/
+procedure drawTransfer(Op : byte; Size : pointer);
+begin
+	drawHeader();
+	Console::PrintLn("PC csatlakozva");
+	Console::NewLine();
+	printOpName(Op);
+	Console::Print(": ");
+	Console::PrintLn(#lastPath);
+	printSize(Size);
+	Console::NewLine();
+	Console::NewLine();
+	Console::PrintLn("NE KAPCSOLD KI A GEPET!");
+	Console::PrintLn("(megszakitas: ESC)");
+	Console::NewLine();
+end;
+
+
+/**
+Az utolsó művelet megjegyzése. CopyPath = 1: a pathBuf a lastPath-ba kerül
+(legfeljebb 31 karakter, hogy egy sorba férjen); 0: a lastPath marad.
+**/
+procedure setLast(Op, St, CopyPath : byte);
+var
+	k : byte;
+begin
+	lastOp := Op;
+	lastSt := St;
+	if (CopyPath = 1) then
+	begin
+		k := 0;
+		while ((pathBuf[k] <> 0) and (k < 31)) do
+		begin
+			lastPath[k] := pathBuf[k];
+			inc(k);
+		end;
+		lastPath[k] := 0;
+	end;
+end;
+
+
+/**
+A folyamatjelző indítása. S: a teljes méret 4 byte-on. 24 lépés van, egy
+lépés a méret / 24: ezt 16 bites számokkal így számoljuk: (méret / 8) / 3.
+512 KB fölött a méret / 8 nem fér 16 bitbe: ott a jelző hamarabb betelik.
+**/
+procedure progStart(S : pointer);
+var
+	base : integer;
+	part : byte;
+begin
+	if ((S[3] <> 0) or (S[2] >= 8)) then
+		base := 65535
+	else
+	begin
+		// méret / 8 = 2. byte * 8192 + 1. byte * 32 + 0. byte / 8
+		// (A 0. byte / 8 külön sorban, eltolással: lásd printSize.)
+		part := S[0] >> 3;
+		base := S[2];
+		base := base * 256 + S[1];
+		base := base * 32;
+		base := base + part;
+	end;
+	progStep := base / 3;
+	if (progStep = 0) then
+		progStep := 1;
+	progAcc := 0;
+	progBars := 0;
+end;
+
+
+/**
+N byte ment át: ha egy lépés betelt, egy '#' a képernyőre.
+**/
+procedure progAdd(N : integer);
+begin
+	progAcc := progAcc + N;
+	while ((progAcc >= progStep) and (progBars < 24)) do
+	begin
+		Console::PutChar(35);
+		progAcc := progAcc - progStep;
+		inc(progBars);
+	end;
+end;
+
+
+// =====================================================================
+// A válasz
+// =====================================================================
+
+/**
+Egy új válasz kezdete a tx pufferben: OP|80h, SEQ, állapot. Az adatot a
+putByte(), putWord(), putText() teszi utána, a sendReply() küldi el.
+**/
+procedure replyBegin(St : byte);
+begin
+	tx[2] := reqOp | $80;
+	tx[3] := reqSeq;
+	tx[4] := St;
+	txp := #tx;
+	txp := txp + 5;
+	txLen := 0;
+end;
+
+
+procedure putByte(B : byte);
+begin
+	txp[0] := B;
+	txp := txp + 1;
+	txLen := txLen + 1;
+end;
+
+
+procedure putWord(W : integer);
+begin
+	putByte(lo(W));
+	putByte(hi(W));
+end;
+
+
+/**
+Egy 0-val lezárt szöveg a válaszba: hossz byte + a karakterek.
+**/
+procedure putText(P : pointer);
+var
+	n, k : byte;
+begin
+	n := TVCnet::StrLen(P);
+	putByte(n);
+	for k := 0 to n do
+		putByte(P[k]);
+end;
+
+
+/**
+A válasz elküldése SEND-del, legfeljebb 255 byte-os darabokban (egy TVCnet
+keret ennyit visz). BUSY: tele a TVCnet küldési sora, kicsit később újra.
+Ha a SEND hibát ad (pl. a PC közben bontott), a kapcsolatot bontjuk.
+**/
+procedure sendReply();
+var
+	total : integer;
+	n, st : byte;
+	p : pointer;
+begin
+	// LEN = OP, SEQ, ST + az adat
+	total := txLen + 3;
+	tx[0] := lo(total);
+	tx[1] := hi(total);
+	total := total + 2;
+	p := #tx;
+	while ((total <> 0) and (dropConn = 0)) do
+	begin
+		if (total > 255) then
+			n := 255
+		else
+			n := total;
+		st := TVCnet::Send(p, n);
+		while (st = TVCnet::BUSY) do
+		begin
+			TVCnet::Pause20ms();
+			st := TVCnet::Send(p, n);
+		end;
+		if (st <> TVCnet::OK) then
+			dropConn := 1;
+		p := p + n;
+		total := total - n;
+	end;
+end;
+
+
+/**
+Válasz adat nélkül.
+**/
+procedure replySimple(St : byte);
+begin
+	replyBegin(St);
+	sendReply();
+end;
+
+
+/**
+A NanoSD unit eredménye protokoll állapotként (a docs/PCNET_PROTOKOLL.md
+4.2 fejezete szerint).
+**/
+function mapNano(Nst : byte) : byte;
+var
+	res : byte;
+begin
+	res := ST_IO_ERROR;
+	if (Nst = NanoSD::OK) then
+		res := ST_OK;
+	if (Nst = NanoSD::ST_NO_SD) then
+		res := ST_NO_SD;
+	// 82h: nincs ilyen fájl, 8Dh: nincs ilyen könyvtár, 98h: a törlendő fájl nincs meg
+	if (Nst = NanoSD::ST_FILE_NOT_FOUND) then
+		res := ST_NOT_FOUND;
+	if (Nst = $8D) then
+		res := ST_NOT_FOUND;
+	if (Nst = $98) then
+		res := ST_NOT_FOUND;
+	// 94h: a könyvtárat nem sikerült létrehozni (a leggyakoribb ok: már van)
+	if (Nst = $94) then
+		res := ST_EXISTS;
+	mapNano := res;
+end;
+
+
+/**
+Válasz a NanoSD eredménye alapján; IO_ERROR-nál az adat a NanoSD kódja.
+**/
+procedure replyNano(Nst : byte);
+var
+	s : byte;
+begin
+	s := mapNano(Nst);
+	replyBegin(s);
+	if (s = ST_IO_ERROR) then
+		putByte(Nst);
+	sendReply();
+end;
+
+
+// =====================================================================
+// A NanoSD állapota
+// =====================================================================
+
+/**
+A nyitott fájl lezárása (ha van).
+**/
+procedure closeFile();
+begin
+	if (fileMode = FILE_READ) then
+		NanoSD::CloseRead();
+	if (fileMode = FILE_WRITE) then
+		NanoSD::CloseWrite();
+	fileMode := FILE_NONE;
+end;
+
+
+/**
+Egy félbehagyott listázás leállítása: amíg a NanoSD listáz, más parancsot
+nem fogad.
+**/
+procedure stopList();
+begin
+	if (listActive = 1) then
+		NanoSD::ListStop();
+	listActive := 0;
+	havePending := 0;
+end;
+
+
+/**
+Egy írásra szánt fájl előkészítése és létrehozása (WRITE_OPEN, COPY).
+Over = 0: ha már van ilyen, TARGET_EXISTS. Over = 1: a régit előbb töröljük,
+mert a NanoSD egy létező fájlba írva a végéhez fűzne.<br/>
+A létezést megnyitással nézzük; a NanoSD ilyenkor a ".CAS" végű nevet is
+kipróbálja, de a név itt mindig ponttal végződik (NeedDot), így ez nem zavar.<br/>
+NanoSD::OK, ha a fájl írásra nyitva van; különben TARGET_EXISTS vagy a
+NanoSD hibakódja.
+**/
+function prepareTarget(P : pointer; Over : byte) : byte;
+var
+	st, res : byte;
+begin
+	res := NanoSD::OK;
+	if (Over = 0) then
+	begin
+		st := NanoSD::OpenRead(P);
+		if (st = NanoSD::OK) then
+		begin
+			NanoSD::CloseRead();
+			res := TARGET_EXISTS;
+		end
+		else
+		if (st <> NanoSD::ST_FILE_NOT_FOUND) then
+			res := st;
+	end
+	else
+		NanoSD::Delete(P);
+	if (res = NanoSD::OK) then
+		res := NanoSD::Create(P, NanoSD::TYPE_RAW);
+	prepareTarget := res;
+end;
+
+
+/**
+Válasz egy fájlművelet kérésére, ha nincs nyitott fájl: NOT_OPEN, vagy
+ABORTED, ha az ESC szakította meg az átvitelt (ezt egyszer adja).
+**/
+procedure replyNotOpen();
+begin
+	if (abortPending = 1) then
+	begin
+		abortPending := 0;
+		replySimple(ST_ABORTED);
+	end
+	else
+		replySimple(ST_NOT_OPEN);
+end;
+
+
+// =====================================================================
+// A műveletek. A kérés adata az rq címen van, reqLen hosszan.
+// =====================================================================
+
+/**
+HELLO: protokoll verzió (1) -> protokoll verzió (1), MAXMSG (2), a program
+verziója (szöveg), SD van-e (1), a NanoSD firmware verziója (szöveg), a
+helyi másolás legnagyobb mérete (2).
+**/
+procedure opHello();
+begin
+	closeFile();
+	stopList();
+	abortPending := 0;
+	if (reqLen < 1) then
+		replySimple(ST_BAD_REQUEST)
+	else
+	begin
+		replyBegin(ST_OK);
+		putByte(PROTO_VERSION);
+		putWord(MAXMSG);
+		putText(#progVersion);
+		putByte(NanoSD::SdPresent());
+		putText(#NanoSD::Version);
+		putWord(copyMax);
+		sendReply();
+		connected := 1;
+		setLast(OP_HELLO, ST_OK, 0);
+		lastPath[0] := 0;
+		drawScreen();
+	end;
+end;
+
+
+/**
+BYE: a PC kilép; utána bont, a TVC újra vár.
+**/
+procedure opBye();
+begin
+	closeFile();
+	stopList();
+	replySimple(ST_OK);
+	connected := 0;
+	lastPath[0] := 0;
+	setLast(OP_BYE, ST_OK, 0);
+	drawScreen();
+end;
+
+
+/**
+PWD: az aktuális könyvtár (szöveg).
+**/
+procedure opPwd();
+var
+	st : byte;
+begin
+	st := NanoSD::Pwd(#pwdBuf);
+	if (st = NanoSD::OK) then
+	begin
+		replyBegin(ST_OK);
+		putText(#pwdBuf);
+		sendReply();
+	end
+	else
+		replyNano(st);
+	lastPath[0] := 0;
+	setLast(OP_PWD, mapNano(st), 0);
+	drawScreen();
+end;
+
+
+/**
+CD, MKDIR, RMDIR, DELETE: egy útvonal, adat nélküli válasz.
+**/
+procedure opPathCommand();
+var
+	st, res : byte;
+begin
+	pp := rq;
+	ppLeft := reqLen;
+	res := takePath(#pathBuf, 0);
+	if ((res = ST_OK) and (ppLeft <> 0)) then
+		res := ST_BAD_REQUEST;
+	if (res = ST_OK) then
+	begin
+		if (reqOp = OP_CD) then
+			st := NanoSD::ChDir(#pathBuf);
+		if (reqOp = OP_MKDIR) then
+			st := NanoSD::MkDir(#pathBuf);
+		if (reqOp = OP_RMDIR) then
+			st := NanoSD::RmDir(#pathBuf);
+		if (reqOp = OP_DELETE) then
+			st := NanoSD::Delete(#pathBuf);
+		replyNano(st);
+		res := mapNano(st);
+	end
+	else
+	begin
+		pathBuf[0] := 0;
+		replySimple(res);
+	end;
+	setLast(reqOp, res, 1);
+	drawScreen();
+end;
+
+
+/**
+LIST: 0 = az első bejegyzésektől, 1 = folytatás -> darabszám (1),
+bejegyzések (17 byte-onként, ahogy a NanoSD adja), van-e még (1).<br/>
+A NanoSD egy bejegyzést ad egyszerre, és amíg listáz, csak a következő
+kérést (ACK) fogadja. Ezért a TVC a lapok között nyitva tartja a listázást,
+és egy bejegyzéssel előre olvas: ha a lap betelt, de jött még egy, az a
+havePending-ben vár a következő lapra, és a válasz "van még" byte-ja 1.
+**/
+procedure opList();
+var
+	mode, count, k, st, err : byte;
+	countPtr : pointer;
+begin
+	err := 0;
+	if (reqLen <> 1) then
+		err := ST_BAD_REQUEST
+	else
+	begin
+		mode := rq[0];
+		if (mode = 0) then
+		begin
+			stopList();
+			st := NanoSD::ListFirst();
+			if (st = NanoSD::OK) then
+			begin
+				listActive := 1;
+				havePending := 1;
+			end
+			else
+			if (st <> NanoSD::END_OF_LIST) then
+				err := mapNano(st);
+		end
+		else
+		if (mode = 1) then
+		begin
+			// Folytatás csak egy félbehagyott lista után lehet.
+			if (listActive = 0) then
+				err := ST_NOT_OPEN;
+		end
+		else
+			err := ST_BAD_REQUEST;
+	end;
+
+	if (err <> 0) then
+		replySimple(err)
+	else
+	begin
+		replyBegin(ST_OK);
+		countPtr := txp;
+		putByte(0);
+		count := 0;
+		while ((havePending = 1) and (count < LIST_PAGE)) do
+		begin
+			for k := 0 to 17 do
+				putByte(NanoSD::Entry[k]);
+			inc(count);
+			st := NanoSD::ListNext();
+			if (st <> NanoSD::OK) then
+			begin
+				// END_OF_LIST: a NanoSD befejezte; hiba: a lista itt véget ér
+				havePending := 0;
+				listActive := 0;
+			end;
+		end;
+		countPtr[0] := count;
+		putByte(havePending);
+		sendReply();
+	end;
+	lastPath[0] := 0;
+	setLast(OP_LIST, err, 0);
+	drawScreen();
+end;
+
+
+/**
+READ_OPEN: útvonal -> méret (4). Utána READ-ek, a végén READ_CLOSE.
+**/
+procedure opReadOpen();
+var
+	st, res : byte;
+begin
+	closeFile();
+	pp := rq;
+	ppLeft := reqLen;
+	res := takePath(#pathBuf, 0);
+	if ((res = ST_OK) and (ppLeft <> 0)) then
+		res := ST_BAD_REQUEST;
+	if (res = ST_OK) then
+	begin
+		st := NanoSD::OpenRead(#pathBuf);
+		res := mapNano(st);
+		if (st = NanoSD::OK) then
+		begin
+			replyBegin(ST_OK);
+			putByte(NanoSD::FileSize[0]);
+			putByte(NanoSD::FileSize[1]);
+			putByte(NanoSD::FileSize[2]);
+			putByte(NanoSD::FileSize[3]);
+			sendReply();
+			fileMode := FILE_READ;
+			abortPending := 0;
+			crc := 0;
+			setLast(OP_READ_OPEN, ST_OK, 1);
+			drawTransfer(OP_READ_OPEN, #NanoSD::FileSize);
+			progStart(#NanoSD::FileSize);
+		end
+		else
+			replyNano(st);
+	end
+	else
+	begin
+		pathBuf[0] := 0;
+		replySimple(res);
+	end;
+	if (res <> ST_OK) then
+	begin
+		setLast(OP_READ_OPEN, res, 1);
+		drawScreen();
+	end;
+end;
+
+
+/**
+READ: a következő darab (legfeljebb READ_ROOM byte); üres adat: vége.
+A NanoSD 64 byte-os darabokat ad, ezért amíg 64 byte még befér, kérünk.
+**/
+procedure opRead();
+var
+	k, eof : byte;
+	room : integer;
+	start : pointer;
+begin
+	if (fileMode <> FILE_READ) then
+		replyNotOpen()
+	else
+	begin
+		replyBegin(ST_OK);
+		start := txp;
+		room := READ_ROOM;
+		eof := 0;
+		while ((room >= 64) and (eof = 0)) do
+		begin
+			k := NanoSD::ReadChunk(txp);
+			if (k = 0) then
+				eof := 1
+			else
+			begin
+				txp := txp + k;
+				txLen := txLen + k;
+				room := room - k;
+			end;
+		end;
+		crcAdd(start, txLen);
+		sendReply();
+		progAdd(txLen);
+	end;
+end;
+
+
+/**
+READ_CLOSE: -> CRC-16 a beolvasott byte-okra (2).
+**/
+procedure opReadClose();
+begin
+	if (fileMode <> FILE_READ) then
+		replyNotOpen()
+	else
+	begin
+		NanoSD::CloseRead();
+		fileMode := FILE_NONE;
+		replyBegin(ST_OK);
+		putWord(crc);
+		sendReply();
+		setLast(OP_READ_OPEN, ST_OK, 0);
+		drawScreen();
+	end;
+end;
+
+
+/**
+WRITE_OPEN: útvonal, felülírás (1), a teljes méret (4).
+**/
+procedure opWriteOpen();
+var
+	st, res, over : byte;
+begin
+	closeFile();
+	pp := rq;
+	ppLeft := reqLen;
+	res := takePath(#pathBuf, 1);
+	if ((res = ST_OK) and (ppLeft <> 5)) then
+		res := ST_BAD_REQUEST;
+	if (res = ST_OK) then
+	begin
+		over := pp[0];
+		sizeBuf[0] := pp[1];
+		sizeBuf[1] := pp[2];
+		sizeBuf[2] := pp[3];
+		sizeBuf[3] := pp[4];
+		st := prepareTarget(#pathBuf, over);
+		if (st = NanoSD::OK) then
+		begin
+			fileMode := FILE_WRITE;
+			abortPending := 0;
+			crc := 0;
+			replySimple(ST_OK);
+			setLast(OP_WRITE_OPEN, ST_OK, 1);
+			drawTransfer(OP_WRITE_OPEN, #sizeBuf);
+			progStart(#sizeBuf);
+		end
+		else
+		if (st = TARGET_EXISTS) then
+		begin
+			res := ST_EXISTS;
+			replySimple(res);
+		end
+		else
+		begin
+			res := mapNano(st);
+			replyNano(st);
+		end;
+	end
+	else
+	begin
+		pathBuf[0] := 0;
+		replySimple(res);
+	end;
+	if (res <> ST_OK) then
+	begin
+		setLast(OP_WRITE_OPEN, res, 1);
+		drawScreen();
+	end;
+end;
+
+
+/**
+WRITE: adat; a NanoSD-re 64 byte-os darabokban megy.
+**/
+procedure opWrite();
+var
+	st, n : byte;
+	left : integer;
+	p : pointer;
+begin
+	if (fileMode <> FILE_WRITE) then
+		replyNotOpen()
+	else
+	begin
+		p := rq;
+		left := reqLen;
+		st := NanoSD::OK;
+		while ((left <> 0) and (st = NanoSD::OK)) do
+		begin
+			if (left > 64) then
+				n := 64
+			else
+				n := left;
+			st := NanoSD::Write(p, n);
+			if (st = NanoSD::OK) then
+			begin
+				crcAdd(p, n);
+				p := p + n;
+				left := left - n;
+			end;
+		end;
+		replyNano(st);
+		progAdd(reqLen);
+	end;
+end;
+
+
+/**
+WRITE_CLOSE: -> CRC-16 a kiírt byte-okra (2).
+**/
+procedure opWriteClose();
+var
+	st : byte;
+begin
+	if (fileMode <> FILE_WRITE) then
+		replyNotOpen()
+	else
+	begin
+		st := NanoSD::CloseWrite();
+		fileMode := FILE_NONE;
+		if (st = NanoSD::OK) then
+		begin
+			replyBegin(ST_OK);
+			putWord(crc);
+			sendReply();
+		end
+		else
+			replyNano(st);
+		setLast(OP_WRITE_OPEN, mapNano(st), 0);
+		drawScreen();
+	end;
+end;
+
+
+/**
+COPY: forrás útvonal, cél útvonal, felülírás (1).<br/>
+A TVC az egész fájlt beolvassa a copyStart címtől, aztán kiírja. Egy .CAS
+fájl olvasásakor a NanoSD levágja a 128 byte-os fejlécet; ilyenkor a TVC
+újraépíti, ugyanúgy, ahogy a PC letöltéskor (00h = 11h, 02h-03h = a teljes
+128 byte-os rekordok száma, 04h = a maradék byte-ok száma, a többi 0), így a
+másolat is betölthető .CAS fájl lesz.
+**/
+procedure opCopy();
+var
+	st, res, over, n, isCas : byte;
+	size, got, hdrN, left : integer;
+	p : pointer;
+begin
+	closeFile();
+	pp := rq;
+	ppLeft := reqLen;
+	res := takePath(#pathBuf, 1);
+	if (res = ST_OK) then
+		res := takePath(#path2Buf, 1);
+	if ((res = ST_OK) and (ppLeft <> 1)) then
+		res := ST_BAD_REQUEST;
+	if (res = ST_OK) then
+	begin
+		over := pp[0];
+		st := NanoSD::OpenRead(#pathBuf);
+		if (st <> NanoSD::OK) then
+		begin
+			res := mapNano(st);
+			replyNano(st);
+		end
+		else
+		begin
+			isCas := endsWithCas(#pathBuf);
+			hdrN := 0;
+			if (isCas = 1) then
+				hdrN := 128;
+			size := NanoSD::FileSize[1];
+			size := size * 256 + NanoSD::FileSize[0];
+			if ((NanoSD::FileSize[2] <> 0) or (NanoSD::FileSize[3] <> 0)) then
+				res := ST_TOO_BIG
+			else
+			if (size > copyMax - hdrN) then
+				res := ST_TOO_BIG;
+			if (res <> ST_OK) then
+			begin
+				NanoSD::CloseRead();
+				replySimple(res);
+			end
+			else
+			begin
+				// A folyamatjelző az olvasásra és az írásra együtt: 2 * (méret + fejléc).
+				left := size + hdrN;
+				left := left * 2;
+				sizeBuf[0] := lo(left);
+				sizeBuf[1] := hi(left);
+				sizeBuf[2] := 0;
+				sizeBuf[3] := 0;
+				setLast(OP_COPY, ST_OK, 1);
+				drawTransfer(OP_COPY, #sizeBuf);
+				progStart(#sizeBuf);
+
+				// Beolvasás; a .CAS fejléce helyét kihagyjuk, később töltjük ki.
+				p := copyStart + hdrN;
+				got := 0;
+				n := NanoSD::ReadChunk(p);
+				while (n <> 0) do
+				begin
+					p := p + n;
+					got := got + n;
+					progAdd(n);
+					// A NanoSD a megadott méretnél többet nem ad; ez csak védelem.
+					if (got > size) then
+						n := 0
+					else
+						n := NanoSD::ReadChunk(p);
+				end;
+				NanoSD::CloseRead();
+
+				if (isCas = 1) then
+				begin
+					// A fejléc: a teljes fájl mérete (fejléccel) 128-as rekordokban.
+					p := copyStart;
+					for n := 0 to 128 do
+						p[n] := 0;
+					left := got + 128;
+					p[0] := $11;
+					p[2] := lo(left / 128);
+					p[3] := hi(left / 128);
+					// (A TRSE Z80 kódja az integer '&'-et nem fordítja le, ezért
+					// az alsó byte-on: a 128-cal vett maradék az alsó 7 bit.)
+					p[4] := lo(left) & 127;
+				end;
+
+				st := prepareTarget(#path2Buf, over);
+				if (st = NanoSD::OK) then
+				begin
+					p := copyStart;
+					left := got + hdrN;
+					while ((left <> 0) and (st = NanoSD::OK)) do
+					begin
+						if (left > 64) then
+							n := 64
+						else
+							n := left;
+						st := NanoSD::Write(p, n);
+						p := p + n;
+						left := left - n;
+						progAdd(n);
+					end;
+					if (st = NanoSD::OK) then
+						st := NanoSD::CloseWrite()
+					else
+						NanoSD::CloseWrite();
+				end;
+				if (st = TARGET_EXISTS) then
+				begin
+					res := ST_EXISTS;
+					replySimple(res);
+				end
+				else
+				begin
+					res := mapNano(st);
+					replyNano(st);
+				end;
+			end;
+		end;
+	end
+	else
+	begin
+		pathBuf[0] := 0;
+		replySimple(res);
+	end;
+	setLast(OP_COPY, res, 0);
+	drawScreen();
+end;
+
+
+/**
+Egy teljes kérés feldolgozása (a msg-ben: OP, SEQ, adat).
+**/
+procedure handleMessage();
+begin
+	reqOp := msg[0];
+	reqSeq := msg[1];
+	reqLen := msgNeed - 2;
+	rq := #msg;
+	rq := rq + 2;
+	// Amíg a NanoSD listáz, más parancsot nem fogad: a LIST-en kívül minden
+	// művelet előtt leállítjuk.
+	if (reqOp <> OP_LIST) then
+		stopList();
+
+	if (reqOp = OP_HELLO) then
+		opHello()
+	else
+	if (reqOp = OP_BYE) then
+		opBye()
+	else
+	if (reqOp = OP_PWD) then
+		opPwd()
+	else
+	if (reqOp = OP_LIST) then
+		opList()
+	else
+	if ((reqOp >= OP_CD) and (reqOp <= OP_DELETE)) then
+		opPathCommand()
+	else
+	if (reqOp = OP_READ_OPEN) then
+		opReadOpen()
+	else
+	if (reqOp = OP_READ) then
+		opRead()
+	else
+	if (reqOp = OP_READ_CLOSE) then
+		opReadClose()
+	else
+	if (reqOp = OP_WRITE_OPEN) then
+		opWriteOpen()
+	else
+	if (reqOp = OP_WRITE) then
+		opWrite()
+	else
+	if (reqOp = OP_WRITE_CLOSE) then
+		opWriteClose()
+	else
+	if (reqOp = OP_COPY) then
+		opCopy()
+	else
+		replySimple(ST_BAD_REQUEST);
+end;
+
+
+// =====================================================================
+// Az üzenetek összerakása a TCP adatfolyamból
+// =====================================================================
+
+/**
+A chunk-ban lévő NEXT darab feldolgozása. A TCP adatfolyamban az üzenetek
+határa nem esik egybe a darabokéval: egy üzenet több darabban is jöhet, és
+egy darab végén már a következő üzenet eleje is lehet. Ezért egy kis
+állapotgép viszi:<br/>
+- hdrHave = 0 vagy 1: a LEN mező byte-jait gyűjti;<br/>
+- hdrHave = 2: a LEN megvan, az üzenet többi része a msg-be kerül, amíg
+msgGot el nem éri a msgNeed-et; akkor jön a handleMessage(), és elölről.
+**/
+procedure feedChunk();
+var
+	n : byte;
+	want : integer;
+	b : byte;
+begin
+	chunkPos := 0;
+	while ((chunkPos < chunkLen) and (dropConn = 0)) do
+	begin
+		if (hdrHave < 2) then
+		begin
+			b := chunk[chunkPos];
+			inc(chunkPos);
+			if (hdrHave = 0) then
+			begin
+				hdrLo := b;
+				hdrHave := 1;
+			end
+			else
+			begin
+				msgNeed := b;
+				msgNeed := msgNeed * 256 + hdrLo;
+				msgGot := 0;
+				msgPtr := #msg;
+				hdrHave := 2;
+				if ((msgNeed < 2) or (msgNeed > MAXMSG)) then
+				begin
+					// Hibás hossz: a folyam többi részében nem találnánk meg az
+					// üzenetek határát, ezért válasz után bontunk.
+					reqOp := 0;
+					reqSeq := 0;
+					replySimple(ST_BAD_REQUEST);
+					dropConn := 1;
+				end;
+			end;
+		end
+		else
+		begin
+			// Ennyi byte van még a darabban, és ennyi kell még az üzenethez.
+			n := chunkLen - chunkPos;
+			want := msgNeed - msgGot;
+			if (want < n) then
+				n := want;
+			cmSrc := #chunk;
+			cmSrc := cmSrc + chunkPos;
+			cmDst := msgPtr;
+			cmLen := n;
+			copyMem();
+			msgPtr := msgPtr + n;
+			msgGot := msgGot + n;
+			chunkPos := chunkPos + n;
+			if (msgGot = msgNeed) then
+			begin
+				hdrHave := 0;
+				handleMessage();
+			end;
+		end;
+	end;
+end;
+
+
+/**
+Egy kapcsolat kiszolgálása a LISTEN után: NEXT-tel olvas, amíg a PC bont
+(LAST), hiba jön, vagy az ESC-et megnyomják. A BUSY azt jelenti, hogy most
+nincs adat (vagy még nem kapcsolódott a PC).
+**/
+procedure serveConnection();
+var
+	st, done : byte;
+begin
+	done := 0;
+	dropConn := 0;
+	hdrHave := 0;
+	idle := 0;
+	while (done = 0) do
+	begin
+		st := TVCnet::Next(0);
+		if ((st = TVCnet::DATA) or (st = TVCnet::LAST)) then
+		begin
+			idle := 0;
+			// Saját másolat, mert a válasz SEND-je felülírja a TVCnet::Reply-t.
+			chunkLen := TVCnet::ReplyLen;
+			cmSrc := TVCnet::Reply;
+			cmDst := #chunk;
+			cmLen := chunkLen;
+			copyMem();
+			feedChunk();
+			if (st = TVCnet::LAST) then
+				done := 1;
+			if (dropConn = 1) then
+			begin
+				TVCnet::Close();
+				done := 1;
+			end;
+		end
+		else
+		if (st = TVCnet::BUSY) then
+		begin
+			if (TVCnet::EscPressed() = 1) then
+			begin
+				if (fileMode = FILE_NONE) then
+				begin
+					quit := 1;
+					done := 1;
+				end
+				else
+				begin
+					// Átvitel közben az ESC csak az átvitelt szakítja meg: a
+					// PC a következő kérésére ABORTED-et kap.
+					closeFile();
+					abortPending := 1;
+					setLast(lastOp, ST_ABORTED, 0);
+					drawScreen();
+					while (TVCnet::EscPressed() = 1) do
+						TVCnet::Pause20ms();
+				end;
+			end;
+			// Egy félig vett üzenet után túl sokáig nem jött semmi: eldobjuk.
+			if (hdrHave <> 0) then
+			begin
+				inc(idle);
+				if (idle >= IDLE_LIMIT) then
+				begin
+					hdrHave := 0;
+					idle := 0;
+				end;
+			end;
+			TVCnet::Pause20ms();
+		end
+		else
+			// NONE (nincs feladat), hiba vagy NO_REPLY: vége a kapcsolatnak
+			done := 1;
+	end;
+	closeFile();
+	stopList();
+	connected := 0;
+end;
+
+
+// =====================================================================
+// A főprogram
+// =====================================================================
+
+begin
+	// A 2-es sebesség a leggyorsabb (lásd README, Sebesség).
+	TVCnet::Speed := TVCnet::SPEED_FAST;
+
+	// A helyi másolás puffere: a program végétől (EndBlock19ef) a CRC
+	// táblázatig (7E00h). A végén 64 byte tartalék, mert a NanoSD egy darabot
+	// (64 byte) egyben ad.
+	asm("
+	ld hl,EndBlock19ef      ;keep
+	ld [copyStart],hl       ;keep
+	ex de,hl
+	ld hl,$7E00-64          ;keep; a CRC táblázat eleje - 64
+	or a
+	sbc hl,de
+	ld [copyMax],hl         ;keep
+	");
+	crcInit();
+
+	Console::Cls();
+	Console::Print("PCnet TVC ");
+	Console::PrintLn(#progVersion);
+	Console::NewLine();
+
+	if (TVCnet::Ping() <> TVCnet::OK) then
+	begin
+		Console::PrintLn("Nincs valasz a TVCnet-tol.");
+		return();
+	end;
+	if (TVCnet::Version < 3) then
+	begin
+		Console::PrintLn("A TVCnet firmware regi:");
+		Console::PrintLn("a LISTEN a 3-as protokolltol van.");
+		return();
+	end;
+	if (NanoSD::Detect() <> NanoSD::OK) then
+	begin
+		Console::PrintLn("Nincs NanoSD kartya.");
+		return();
+	end;
+
+	lastPath[0] := 0;
+	while (quit = 0) do
+	begin
+		mainSt := TVCnet::Listen(0);
+		if (mainSt <> TVCnet::OK) then
+		begin
+			Console::Print("LISTEN hiba: ");
+			Console::PrintNum(mainSt);
+			Console::NewLine();
+			quit := 1;
+		end
+		else
+		begin
+			TVCnet::Status();
+			drawScreen();
+			serveConnection();
+		end;
+	end;
+
+	TVCnet::Close();
+	Console::Cls();
+	Console::PrintLn("PCnet TVC: vege");
+	asm("
+pcnet_exit:
+	");
+end.

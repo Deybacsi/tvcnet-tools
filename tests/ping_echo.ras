@@ -1,0 +1,74 @@
+program PingEcho;
+/*
+  Teszt: PING és ECHO mindhárom sebességgel.
+
+  A program minden sebességen (0, 1, 2) küld egy PING-et és egy 254 byte-os
+  ECHO-t, és az eredményt a 7000h-tól kezdve a memóriába írja, sebességenként
+  8 byte-ot:
+
+    +0  a PING állapota          (00h = OK)
+    +1  a protokoll verzió       (02h)
+    +2  a PING ismétlései
+    +3  az ECHO állapota         (00h = OK)
+    +4  az ECHO válasz hossza    (254)
+    +5  1, ha minden byte változatlanul jött vissza, különben 0
+    +6  az ECHO ismétlései
+    +7  A5h, jelzés, hogy ennek a sebességnek a tesztje lefutott
+
+  A 7018h-n 0, ha a végén is tiltva vannak a megszakítások.
+
+  A végén a 'test_done' címkén álló végtelen ciklusban áll meg, itt olvassa
+  vissza a memóriát a tesztfuttató (tests/run_tests.sh).
+*/
+@use "../unit/tvcnet"
+
+var
+	results : array[24] of byte at $7000;
+	pattern : array[254] of byte;
+	s, i, same, status : byte;
+	p : pointer;
+
+begin
+	// Ez a teszt tiltott megszakítással fut (a net teszt bekapcsolttal), így a
+	// unit mindkét esetet kipróbálja: tiltva is tiltva kell hagynia.
+	asm(" di");
+
+	// Minta mindenféle byte-tal, a keret jelölő byte-jaival (A5h, 6Ah) is.
+	// (A TRSE 'for' ciklusa a felső határt már nem futja le: 0..253.)
+	for i := 0 to 254 do
+		pattern[i] := i * 7 + 3;
+
+	for s := 0 to 3 do
+	begin
+		TVCnet::Speed := s;
+
+		status := TVCnet::Ping();
+		results[s * 8 + 0] := status;
+		results[s * 8 + 1] := TVCnet::Version;
+		results[s * 8 + 2] := TVCnet::Retries;
+
+		status := TVCnet::Echo(#pattern, 254);
+		results[s * 8 + 3] := status;
+		results[s * 8 + 4] := TVCnet::ReplyLen;
+		same := 1;
+		p := TVCnet::Reply;
+		for i := 0 to 254 do
+			if (p[i] <> pattern[i]) then
+				same := 0;
+		results[s * 8 + 5] := same;
+		results[s * 8 + 6] := TVCnet::Retries;
+		results[s * 8 + 7] := $A5;
+	end;
+
+	// Tiltva maradtak-e a megszakítások (0 a 7018h-n)?
+	asm("
+	ld a,i
+	ld a,0
+	jp po,test_int_off
+	inc a
+test_int_off:
+	ld ($7018),a
+test_done:
+	jr test_done
+	");
+end.

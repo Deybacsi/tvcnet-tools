@@ -1,0 +1,18 @@
+# Belső fájlok: a tervezési és munkajegyzetek nem kerülnek a nyilvános repóba
+CLAUDE.md
+DECISIONS.md
+working-style-notes.md
+belso/
+
+# Fordítási kimenet (a TRSE a .ras mellé írja a <program>.asm, .bin, .cas és .sym fájlt)
+*.asm
+*.bin
+*.cas
+*.sym
+build/
+# A menu/build.sh test által generált forrás
+menu/menu_test.ras
+
+# A tesztek képernyőképei és a Python gyorsítótára
+tests/out/
+__pycache__/

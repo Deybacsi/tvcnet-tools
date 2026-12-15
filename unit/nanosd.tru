@@ -1,0 +1,700 @@
+/*
+  NanoSD unit TRSE-hez (Videoton TV Computer)
+  ===========================================
+
+  A NanoSD IO kártya (Vass Sándor, https://github.com/dikdom/TVC-NanoSD)
+  közvetlen kezelése a kártya port protokolljával, az operációs rendszer
+  magnó hívásai nélkül. Így:
+  - bármilyen fájl byte-ra pontosan írható (a .CAS fájl is, a saját
+    fejlécével, a NanoSD nem tesz elé újat);
+  - könyvtárat lehet listázni, váltani, létrehozni, törölni.
+
+  A protokoll a NanoSD forrásából (Nano firmware v0.32: TVC_NanoCartSD.ino,
+  ROM v0.33: NanoSDROM_*.z80, 3fb88f2 commit):
+
+  - A kártya a slotja mind a 16 portján ugyanaz a regiszter: a 0. slotban a
+    10h, az 1.-ben a 20h, a 2.-ban a 30h, a 3.-ban a 40h port.
+  - A TVC OUT-tal küld egy parancsot, utána a paramétereit. A Nano a byte-okat
+    egy 80 byte-os sorba teszi, és sorban dolgozza fel.
+  - Az IN mindig azt adja, amit a Nano az ELŐZŐ IN után töltött a
+    regiszterbe. Ezért egy parancs után az első IN eredményét el kell dobni.
+  - Ha a Nano állapota 80h vagy afölötti, az IN az állapotot adja
+    (80h: még dolgozik, 81h: paraméterre vár, a többi az eredmény). Ha az
+    állapot 80h alatti (OK), az IN a kimeneti sor következő byte-ját adja:
+    ilyenkor jön az adat (pl. egy hossz, aztán a byte-ok).
+  - A Nano egy megszakításban veszi és adja a byte-okat; két OUT, illetve
+    két IN között hagyni kell neki időt. Ez a unit 100 µs-ot vár, kivéve a
+    Write() adat byte-jait: azokat a NanoSD ROM ütemében küldi (a ROM 65
+    órajelenként, kb. 21 µs-onként, itt 76 órajel, kb. 24 µs). Olvasáskor a
+    ROM is kb. 100 µs-ot hagy byte-onként, ezért ott marad a 100 µs.
+
+  A kártya slotját az operációs rendszer magnó átirányításából veszi (a
+  NanoSD indításkor a 0B05h-ra 80h + a slot számát írja), és a NanoSD
+  firmware verziójának lekérdezésével ellenőrzi.
+
+  Egyszerre egy fájl lehet nyitva (olvasásra VAGY írásra), mert a Nano is
+  csak egyet kezel.
+*/
+Unit NanoSD;
+
+var
+	// ----------------------------------------------------------------
+	// A unit saját eredménykódjai
+	// ----------------------------------------------------------------
+	const OK : byte = $00;
+	const END_OF_LIST : byte = $01;   // ListFirst/ListNext: nincs több bejegyzés
+	const TIMEOUT : byte = $FD;       // a Nano nem válaszolt időben
+	const NO_CARD : byte = $FE;       // nincs NanoSD (vagy a Detect() még nem futott)
+	// A többi hibakód a Nano állapotkódja, pl.:
+	const ST_FILE_NOT_FOUND : byte = $82;
+	const ST_CARD_NOT_READY : byte = $86;
+	const ST_NO_SD : byte = $FF;      // nincs SD kártya a foglalatban
+
+	// A Nano parancskódjai (a firmware COMMANDS felsorolása)
+	const CMD_OPEN : byte = $00;
+	const CMD_CLOSE : byte = $01;
+	const CMD_CHDIR : byte = $02;
+	const CMD_LIST : byte = $03;
+	const CMD_ACK_LIST : byte = $04;
+	const CMD_GETDATA : byte = $05;
+	const CMD_GETCDIR : byte = $07;
+	const CMD_CREATE : byte = $0A;
+	const CMD_PUTDATA : byte = $0B;
+	const CMD_CLOSEWRITE : byte = $0C;
+	const CMD_GETPARAMETER : byte = $0D;
+	const CMD_MKDIR : byte = $0F;
+	const CMD_RMDIR : byte = $10;
+	const CMD_DELETE : byte = $11;
+
+	// Fájltípus a Create()-hez: 0 = nyers fájl (a .CAS is úgy, ahogy van),
+	// 11h / 01h = a Nano maga ír elé 128 byte-os CAS fejlécet.
+	const TYPE_RAW : byte = $00;
+
+	// A Write() egy hívásban legfeljebb ennyi byte-ot küld (a Nano bemeneti
+	// sora 80 byte, a parancs és a hossz is belefér).
+	const MAX_PUT : byte = 64;
+
+	// A kártya portja (10h, 20h, 30h, 40h); 0: nincs meg. A Detect() állítja,
+	// de kézzel is megadható.
+	Port : byte = 0;
+	// A Nano firmware verziója szövegként (Detect() után), pl. "NanoSD Arduino fw v0.32"
+	Version : array[40] of byte;
+	// Egy könyvtárbejegyzés (ListFirst/ListNext után), 17 byte:
+	//   0-11: név 8.3 alakban, szóközzel kiegészítve
+	//   12:   0 = könyvtár, 1 = fájl
+	//   13-16: méret, alsó byte először (.CAS fájlnál 128-cal kevesebb)
+	Entry : array[17] of byte;
+	// OpenRead() után a fájl mérete, alsó byte először (.CAS fájlnál a
+	// fejléc nélkül, mert azt a Nano olvasáskor levágja)
+	FileSize : array[4] of byte;
+	// Ennyi ms-ig várunk a Nano válaszára (egy könyvtár létrehozása
+	// másodpercekig is tarthat)
+	TimeoutMs : integer = 10000;
+
+	// Az operációs rendszer magnó bemenet átirányítása (0B05h): a NanoSD
+	// indításkor 80h + a saját slotja számát írja ide.
+	casRedirect : byte at $0B05;
+
+	// Belső változók
+	b : byte;
+	tmp : byte;
+	nameLen : byte;
+	// A Write() gyors ciklusának paraméterei (az asm innen olvassa)
+	wrPtr : pointer;
+	wrLen : byte;
+
+
+// ---------------------------------------------------------------------
+// A legalsó réteg: időzítés, egy byte ki, egy byte be
+// ---------------------------------------------------------------------
+
+/**
+Kb. 100 µs várakozás (312 órajel 3,125 MHz-en).
+**/
+procedure Wait100us();
+begin
+	asm("
+	; 23 kör x 13 órajel (djnz: 13) + a hívás és a betöltés kb. 312 órajel
+	ld b,22                 ;keep
+nsd_w100:
+	djnz nsd_w100
+	");
+end;
+
+
+/**
+Kb. 1 ms várakozás.
+**/
+procedure Wait1ms();
+var
+	i : byte;
+begin
+	for i := 0 to 10 do
+		Wait100us();
+end;
+
+
+/**
+Egy byte ki a kártya portjára, utána 100 µs szünet.
+**/
+procedure OutByte(b : global byte);
+begin
+	asm("
+	ld a,[NanoSD_Port]      ;keep
+	ld c,a                  ;keep
+	ld a,[NanoSD_b]         ;keep
+	out (c),a
+	");
+	Wait100us();
+end;
+
+
+/**
+100 µs szünet, utána egy byte be a kártya portjáról.
+**/
+function InByte() : byte;
+begin
+	Wait100us();
+	asm("
+	ld a,[NanoSD_Port]      ;keep
+	ld c,a                  ;keep
+	in a,(c)
+	ld [NanoSD_tmp],a       ;keep
+	");
+	InByte := tmp;
+end;
+
+
+/**
+Egy parancs elküldése után: eldobja a késleltetett első IN-t, aztán addig
+olvas, amíg a Nano dolgozik (80h), paraméterre vár (81h) vagy üres a
+kimeneti sora (89h). Az első ettől eltérő értéket adja vissza: egy állapotot
+(80h fölött) vagy az adat első byte-ját (80h alatt). TimeoutMs után TIMEOUT.
+**/
+function isBusy(V : byte) : byte;
+var
+	res : byte;
+begin
+	// (A TRSE nem fogad el kettőnél több tagú 'or'-t, ezért egyenként.)
+	res := 0;
+	if (V = $80) then
+		res := 1;
+	if (V = $81) then
+		res := 1;
+	if (V = $89) then
+		res := 1;
+	isBusy := res;
+end;
+
+function WaitResult() : byte;
+var
+	v, polls : byte;
+	ms : integer;
+begin
+	v := InByte();          // a késleltetett, régi érték: eldobjuk
+	v := $80;
+	ms := 0;
+	polls := 0;
+	// Kb. 100 µs-onként kérdezünk (az InByte maga vár ennyit), mert a Nano
+	// egy 64 byte-os darab kiírásával néhány ms alatt végez; ezredmásodpercenként
+	// kérdezve darabonként akár 1 ms is elveszne. A ROM is sűrűn kérdez.
+	// Egy kérdés a hívással együtt kb. 125 µs, így 8 kérdés kb. 1 ms.
+	while (isBusy(v) = 1) do
+	begin
+		v := InByte();
+		if (isBusy(v) = 1) then
+		begin
+			inc(polls);
+			if (polls = 8) then
+			begin
+				polls := 0;
+				inc(ms);
+				if (ms >= TimeoutMs) then
+					v := TIMEOUT;
+			end;
+		end;
+	end;
+	WaitResult := v;
+end;
+
+
+/**
+Egy 0-val lezárt szöveg kiküldése, a lezáró 0-val együtt (OPEN, CHDIR,
+MKDIR, RMDIR, DELETE paramétere).
+**/
+procedure OutString(Str : pointer);
+var
+	i : byte;
+begin
+	i := 0;
+	while (Str[i] <> 0) do
+	begin
+		OutByte(Str[i]);
+		inc(i);
+	end;
+	OutByte(0);
+end;
+
+
+// ---------------------------------------------------------------------
+// A kártya megkeresése és az állapota
+// ---------------------------------------------------------------------
+
+/**
+GETPARAMETER: egy paraméter lekérdezése. 0-2: egy byte (a visszatérési
+érték), 3: a firmware verziója szövegként a Version-be (a visszatérési érték
+ilyenkor 0). Hibánál a Nano állapotkódja, TIMEOUT, ill. NO_CARD.
+**/
+function GetParameter(Id : byte) : byte;
+var
+	t, i, res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		OutByte(CMD_GETPARAMETER);
+		OutByte(Id);
+		t := WaitResult();
+		// 80h alatt az első adat byte jött: a típus (1: byte, 3: szöveg)
+		if (t < $80) then
+		begin
+			if (t = 3) then
+			begin
+				i := 0;
+				b := 1;
+				while ((b <> 0) and (i < 39)) do
+				begin
+					b := InByte();
+					Version[i] := b;
+					inc(i);
+				end;
+				Version[i] := 0;
+				res := 0;
+			end
+			else
+				res := InByte();
+		end
+		else
+			res := t;
+	end;
+	GetParameter := res;
+end;
+
+
+/**
+Megkeresi a NanoSD-t. OK, ha megvan (a Port és a Version be van állítva),
+különben NO_CARD. Ha a Port már be van állítva (pl. kézzel), csak ellenőriz.
+**/
+function Detect() : byte;
+var
+	redirect, res : byte;
+begin
+	res := NO_CARD;
+	if (Port = 0) then
+	begin
+		redirect := casRedirect;
+		// (A TRSE-ben a bitenkénti ÉS a '&', az 'and' logikai művelet.)
+		if ((redirect & $80) <> 0) then
+			Port := ((redirect & 3) + 1) * 16;
+	end;
+	if (Port <> 0) then
+	begin
+		// Ellenőrzés: a firmware verziója "NanoSD"-vel kezdődik-e.
+		Version[0] := 0;
+		if (GetParameter(3) = 0) then
+		begin
+			if ((Version[0] = $4E) and (Version[4] = $53)) then    // "N...S"
+				if (Version[5] = $44) then                          // "D"
+					res := OK;
+		end;
+		if (res <> OK) then
+			Port := 0;
+	end;
+	Detect := res;
+end;
+
+
+/**
+Van-e SD kártya a foglalatban (1) vagy nincs (0).
+**/
+function SdPresent() : byte;
+var
+	res : byte;
+begin
+	res := 0;
+	if (GetParameter(2) = 1) then
+		res := 1;
+	SdPresent := res;
+end;
+
+
+// ---------------------------------------------------------------------
+// Könyvtárak
+// ---------------------------------------------------------------------
+
+/**
+Az aktuális könyvtár (pl. "/GAMES/") a Buf-ba, 0-val lezárva (legalább 128
+byte kell). OK vagy hibakód.
+**/
+function Pwd(Buf : pointer) : byte;
+var
+	n, i, res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		OutByte(CMD_GETCDIR);
+		n := WaitResult();
+		if (n < $80) then
+		begin
+			// az első byte a hossz, utána a karakterek
+			i := 0;
+			while (i < n) do
+			begin
+				Buf[i] := InByte();
+				inc(i);
+			end;
+			Buf[n] := 0;
+			res := OK;
+		end
+		else
+			res := n;
+	end;
+	Pwd := res;
+end;
+
+
+/**
+Belső: egy útvonalas parancs (CHDIR, MKDIR, RMDIR, DELETE). OK, ha a Nano a
+Good állapotot adta, különben a kapott állapot.
+**/
+function pathCommand(PCmd : byte; Path : pointer; Good : byte) : byte;
+var
+	st, res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		OutByte(PCmd);
+		OutString(Path);
+		st := WaitResult();
+		if (st = Good) then
+			res := OK
+		else
+			res := st;
+	end;
+	pathCommand := res;
+end;
+
+
+/**
+Könyvtárváltás. A Path lehet abszolút ("/GAMES") vagy relatív ("GAMES",
+"../"). OK vagy 8Dh (nincs ilyen könyvtár).
+**/
+function ChDir(Path : pointer) : byte;
+begin
+	ChDir := pathCommand(CMD_CHDIR, Path, $8C);
+end;
+
+
+/**
+Könyvtár létrehozása (a hiányzó szülő könyvtárakkal együtt). OK vagy 94h.
+**/
+function MkDir(Path : pointer) : byte;
+begin
+	MkDir := pathCommand(CMD_MKDIR, Path, $93);
+end;
+
+
+/**
+Üres könyvtár törlése. OK vagy 96h (nem üres, vagy nincs ilyen).
+**/
+function RmDir(Path : pointer) : byte;
+begin
+	RmDir := pathCommand(CMD_RMDIR, Path, $95);
+end;
+
+
+/**
+Fájl törlése. OK vagy 98h (nincs ilyen, vagy könyvtár).
+**/
+function Delete(Path : pointer) : byte;
+begin
+	Delete := pathCommand(CMD_DELETE, Path, $97);
+end;
+
+
+/**
+Belső: egy listabejegyzés beolvasása az Entry-be, miután a parancs elment.
+**/
+function listRead() : byte;
+var
+	st, i, res : byte;
+begin
+	st := WaitResult();
+	// A bejegyzés a kimeneti sorban: egy 00h (OK), utána 17 byte.
+	if (st = 0) then
+	begin
+		for i := 0 to 17 do
+			Entry[i] := InByte();
+		res := OK;
+	end
+	else
+	if (st = $84) then
+		res := END_OF_LIST
+	else
+		res := st;
+	listRead := res;
+end;
+
+
+/**
+Az aktuális könyvtár első bejegyzése az Entry-be. OK, END_OF_LIST (üres
+könyvtár) vagy hibakód.<br/>
+Fontos: a lista közben a Nano a következő ListNext()-re vár, más parancsot
+nem fogad. Ha nem megyünk végig a listán, ListStop() kell.
+**/
+function ListFirst() : byte;
+var
+	res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		OutByte(CMD_LIST);
+		res := listRead();
+	end;
+	ListFirst := res;
+end;
+
+
+/**
+A következő bejegyzés az Entry-be. OK, END_OF_LIST vagy hibakód.
+**/
+function ListNext() : byte;
+var
+	res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		OutByte(CMD_ACK_LIST);
+		res := listRead();
+	end;
+	ListNext := res;
+end;
+
+
+/**
+A lista félbehagyása: bármilyen nem ACK byte leállítja a Nano-t.
+**/
+procedure ListStop();
+begin
+	if (Port <> 0) then
+	begin
+		OutByte($FF);
+		tmp := WaitResult();
+	end;
+end;
+
+
+// ---------------------------------------------------------------------
+// Olvasás
+// ---------------------------------------------------------------------
+
+/**
+Fájl megnyitása olvasásra. OK (a FileSize-ban a méret), vagy 82h (nincs
+ilyen fájl), vagy más hibakód.<br/>
+A Nano tulajdonságai: a nevet nagybetűsíti; ha nincs ilyen fájl és nem
+.CAS a vége, ".CAS"-szal is megpróbálja; .CAS fájlnál a 128 byte-os
+fejlécet levágja, ha az első byte 01h vagy 11h.
+**/
+function OpenRead(Path : pointer) : byte;
+var
+	n, i, res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		OutByte(CMD_OPEN);
+		OutString(Path);
+		n := WaitResult();
+		if (n < $80) then
+		begin
+			// A válasz: a név hossza, a név (a kiterjesztés nélkül), a méret (4 byte).
+			i := 0;
+			while (i < n) do
+			begin
+				tmp := InByte();
+				inc(i);
+			end;
+			for i := 0 to 4 do
+				FileSize[i] := InByte();
+			res := OK;
+		end
+		else
+			res := n;
+	end;
+	OpenRead := res;
+end;
+
+
+/**
+A nyitott fájl következő darabja (legfeljebb 64 byte) a Buf-ba. A beolvasott
+byte-ok számát adja vissza; 0: vége a fájlnak (vagy hiba, lásd LastRead).
+**/
+function ReadChunk(Buf : pointer) : byte;
+var
+	n, i, res : byte;
+begin
+	res := 0;
+	if (Port <> 0) then
+	begin
+		OutByte(CMD_GETDATA);
+		n := WaitResult();
+		// 80h alatt: a darab hossza, utána a byte-ok; 83h: vége a fájlnak.
+		if ((n < $80) and (n <> 0)) then
+		begin
+			i := 0;
+			while (i < n) do
+			begin
+				Buf[i] := InByte();
+				inc(i);
+			end;
+			res := n;
+		end;
+	end;
+	ReadChunk := res;
+end;
+
+
+/**
+Az olvasásra nyitott fájl lezárása.
+**/
+function CloseRead() : byte;
+var
+	st, res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		OutByte(CMD_CLOSE);
+		st := WaitResult();
+		res := st;
+		if (st = $8A) then
+			res := OK;
+	end;
+	CloseRead := res;
+end;
+
+
+// ---------------------------------------------------------------------
+// Írás
+// ---------------------------------------------------------------------
+
+/**
+Fájl létrehozása írásra.<br/>
+<ul>
+<li>Path: a fájl útvonala, legfeljebb 63 karakter</li>
+<li>FType: TYPE_RAW (0): a byte-ok úgy kerülnek a fájlba, ahogy a Write()
+küldi; 11h vagy 01h: a Nano 128 byte-os CAS fejlécet ír elé</li>
+</ul>
+Figyelem: ha a fájl már létezik, a Nano a VÉGÉHEZ fűz (a firmware FILE_WRITE
+módja miatt). Felülíráshoz előbb Delete() kell.<br/>
+Ha a névben nincs pont, a Nano ".CAS"-t tesz a végére.
+**/
+function Create(Path : pointer; FType : byte) : byte;
+var
+	n, i, st, res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		// A CREATE paramétere: a név hossza, a név (lezáró 0 nélkül), a típus.
+		n := 0;
+		while ((Path[n] <> 0) and (n < 63)) do
+			inc(n);
+		OutByte(CMD_CREATE);
+		OutByte(n);
+		i := 0;
+		while (i < n) do
+		begin
+			OutByte(Path[i]);
+			inc(i);
+		end;
+		OutByte(FType);
+		st := WaitResult();
+		res := st;
+		if (st = $8F) then
+			res := OK;
+	end;
+	Create := res;
+end;
+
+
+/**
+Legfeljebb 64 byte írása a Create()-tel nyitott fájlba. OK vagy hibakód
+(92h: nem sikerült írni).
+**/
+function Write(Buf : pointer; Len : byte) : byte;
+var
+	st, res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		if (Len > MAX_PUT) then
+			Len := MAX_PUT;
+		OutByte(CMD_PUTDATA);
+		OutByte(Len);
+		// Az adat byte-jai gyorsan, a NanoSD ROM ütemében: a ROM
+		// (NanoSDROM_func_blkio.z80, SEND_SMALL_BLOCK_LOOP) 65 órajelenként
+		// (kb. 21 µs) küld egy byte-ot, a Nano ezt bírja. Itt egy byte 76
+		// órajel (kb. 24 µs): ld 7 + out 12 + inc 6 + 2 x ex (sp),hl 38 + djnz 13.
+		// (A parancs és a hossz után marad a 100 µs, az darabonként csak kettő.)
+		wrPtr := Buf;
+		wrLen := Len;
+		if (Len <> 0) then
+			asm("
+			ld hl,[NanoSD_wrPtr]    ;keep
+			ld a,[NanoSD_wrLen]     ;keep
+			ld b,a                  ;keep
+			ld a,[NanoSD_Port]      ;keep
+			ld c,a                  ;keep
+nsd_put_loop:
+			ld a,(hl)               ;keep
+			out (c),a
+			inc hl
+			ex (sp),hl              ; csak várakozás: 2 x 19 órajel
+			ex (sp),hl
+			djnz nsd_put_loop
+			");
+		st := WaitResult();
+		res := st;
+		if (st = $91) then
+			res := OK;
+	end;
+	Write := res;
+end;
+
+
+/**
+Az írásra nyitott fájl lezárása.
+**/
+function CloseWrite() : byte;
+var
+	st, res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		OutByte(CMD_CLOSEWRITE);
+		st := WaitResult();
+		res := st;
+		if (st = $8A) then
+			res := OK;
+	end;
+	CloseWrite := res;
+end;
+
+end.

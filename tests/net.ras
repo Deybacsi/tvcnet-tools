@@ -1,0 +1,163 @@
+program Net;
+/*
+  Teszt: STATUS, GET, NEXT, OPEN, SEND, CLOSE, TERM és a kényelmi réteg.
+
+  A tesztfuttató (tests/run_tests.sh) két helyi szervert indít:
+  - HTTP a 127.0.0.1:8765-ön, rajta a hello.txt (20 sor, 680 byte);
+  - TCP echo a 127.0.0.1:8766-on (mindent visszaküld).
+
+  Az eredmények a 7000h-tól (a futtató a 7000h-7FFFh területet menti):
+
+    7000  PING állapot
+    7001  STATUS állapot, 7002 WifiOn, 7003 JobState
+    7004  GetToMem állapot a 0., 1., 2. sebességen (7004, 7005, 7006)
+    7008  GotLen a 0., 1., 2. sebességen (2-2 byte, alsó byte először)
+    7010  ReadByte: ReadStatus, 7011-7012 a byte-ok száma, 7013 8 bites összegük
+    7014  404 teszt: GET állapot, 7015 WaitNext állapot, 7016-7017 HttpStatus
+    7018  TCP: OPEN, 7019 SEND, 701A az olvasás vége (ReadStatus), 701B a
+          visszakapott byte-ok száma, 701C CLOSE
+    7020  TERM: az utolsó állapot, 7021 a kiírt byte-ok száma
+    7022  1, ha a végén is be vannak kapcsolva a megszakítások
+    7023  WIFI állapot
+    7400  a GetToMem tartalma (a 2. sebességé)
+    7500  a TCP-n visszakapott byte-ok
+    7600  amit a TERM kiírt
+
+  A végén a 'test_done' címkén álló végtelen ciklusban áll meg.
+*/
+@use "../unit/tvcnet"
+
+var
+	r : array[64] of byte at $7000;
+	getBuf : array[256] of byte at $7400;
+	tcpBuf : array[256] of byte at $7500;
+	termBuf : array[256] of byte at $7600;
+	// A '//' a TRSE szöveg konstansában elveszne, ezért karakterkóddal (47) áll,
+	// és a második résztől a ':' is (58), lásd a unit elején.
+	urlHello : string = ("http:", 47, 47, "127.0.0.1", 58, "8765/hello.txt");
+	urlMissing : string = ("http:", 47, 47, "127.0.0.1", 58, "8765/nincs.txt");
+	echoHost : string = "127.0.0.1:8766";
+	tcpText : string = "TCP teszt 1234";
+	wifiName : string = "Otthon";
+	wifiPass : string = "titok,123";
+	atCmd : array[3] of byte = ($41, $54, $0D);    // "AT" + CR
+	s, st, c, sum, n, k : byte;
+	count : integer;
+	p : pointer;
+
+// A TERM válaszát a termBuf végére fűzi
+procedure TermAppend();
+var
+	i : byte;
+begin
+	p := TVCnet::Reply;
+	i := 0;
+	while ((i < TVCnet::ReplyLen) and (n < 255)) do
+	begin
+		termBuf[n] := p[i];
+		inc(n);
+		inc(i);
+	end;
+end;
+
+begin
+	// Ez a teszt bekapcsolt megszakítással fut, mint a valódi gépen a BASIC-ből
+	// indított program: a unitnak minden hívás után vissza kell kapcsolnia.
+	// (A ping_echo teszt tiltott megszakítással fut, így mindkét eset ki van
+	// próbálva.) A tesztfuttató is így indítja, ez csak a biztonság kedvéért van.
+	asm(" ei");
+
+	TVCnet::Speed := TVCnet::SPEED_FAST;
+	r[0] := TVCnet::Ping();
+
+	st := TVCnet::Status();
+	r[1] := st;
+	r[2] := TVCnet::WifiOn;
+	r[3] := TVCnet::JobState;
+
+	// --- GetToMem mindhárom sebességgel -------------------------------------
+	// (A 680 byte-ból csak az első 256 fér a getBuf-ba: a MaxLen 256, így a
+	// CLOSE ágat is kipróbálja. A GotLen 256 lesz, az állapot OK.)
+	for s := 0 to 3 do
+	begin
+		TVCnet::Speed := s;
+		r[4 + s] := TVCnet::GetToMem(#urlHello, #getBuf, 256);
+		r[8 + s * 2] := lo(TVCnet::GotLen);
+		r[9 + s * 2] := hi(TVCnet::GotLen);
+	end;
+	TVCnet::Speed := TVCnet::SPEED_FAST;
+
+	// --- Az egész fájl byte-onként a ReadByte()-tal ----------------------------
+	st := TVCnet::Get(#urlHello);
+	TVCnet::ReadBegin();
+	count := 0;
+	sum := 0;
+	c := TVCnet::ReadByte();
+	while (TVCnet::ReadEof = 0) do
+	begin
+		inc(count);
+		sum := sum + c;
+		c := TVCnet::ReadByte();
+	end;
+	r[$10] := TVCnet::ReadStatus;
+	r[$11] := lo(count);
+	r[$12] := hi(count);
+	r[$13] := sum;
+
+	// --- Nem létező fájl: HTTP 404 -------------------------------------------
+	r[$14] := TVCnet::Get(#urlMissing);
+	r[$15] := TVCnet::WaitNext(0);
+	r[$16] := lo(TVCnet::HttpStatus);
+	r[$17] := hi(TVCnet::HttpStatus);
+
+	// --- TCP echo ----------------------------------------------------------------
+	r[$18] := TVCnet::Open(#echoHost);
+	r[$19] := TVCnet::Send(#tcpText, TVCnet::StrLen(#tcpText));
+	TVCnet::ReadBegin();
+	n := 0;
+	k := TVCnet::StrLen(#tcpText);
+	while (n < k) do
+	begin
+		c := TVCnet::ReadByte();
+		if (TVCnet::ReadEof = 1) then
+			k := 0
+		else
+		begin
+			tcpBuf[n] := c;
+			inc(n);
+		end;
+	end;
+	r[$1A] := TVCnet::ReadStatus;
+	r[$1B] := n;
+	r[$1C] := TVCnet::Close();
+
+	// --- TERM: "AT" + CR, utána néhány üres lekérdezés -------------------------
+	n := 0;
+	st := TVCnet::Term(#atCmd, 3);
+	TermAppend();
+	for k := 0 to 5 do
+	begin
+		st := TVCnet::Term(0, 0);
+		TermAppend();
+	end;
+	r[$20] := st;
+	r[$21] := n;
+
+	// --- WIFI: a freeTVC csak megjegyzi a nevet, és OK-t ad -------------------
+	r[$23] := TVCnet::Wifi(#wifiName, #wifiPass);
+
+	// Be vannak-e még kapcsolva a megszakítások (1)? A unit nem hagyhatja tiltva.
+	asm("
+	ld a,i
+	ld a,0
+	jp po,test_int_off
+	inc a
+test_int_off:
+	ld ($7022),a
+	");
+
+	asm("
+test_done:
+	jr test_done
+	");
+end.

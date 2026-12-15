@@ -1,0 +1,61 @@
+program ListenTest;
+/*
+  Teszt: LISTEN, a TVC mint TCP szerver.
+
+  A program a 6465-ös porton vár egy kliensre (a tesztfuttató Python
+  kliense kapcsolódik). Amit a kliens küld, azt "TVC:" előtaggal visszaküldi,
+  aztán megvárja, hogy a kliens bontson.
+
+  Az eredmények a 7000h-tól:
+
+    7000  PING állapot, 7001 protokoll verzió (03h)
+    7002  LISTEN állapot
+    7003  az első adat állapota (DATA), 7004 a hossza, 7100-tól maga az adat
+    7005  SEND állapot
+    7006  a vége: LAST, ha a kliens bontott
+*/
+@use "../unit/tvcnet"
+
+var
+	r : array[16] of byte at $7000;
+	got : array[256] of byte at $7100;
+	prefix : string = "TVC:";
+	answer : array[64] of byte;
+	st, n, i : byte;
+	p : pointer;
+
+begin
+	asm(" ei");
+	TVCnet::Speed := TVCnet::SPEED_FAST;
+	r[0] := TVCnet::Ping();
+	r[1] := TVCnet::Version;
+	r[2] := TVCnet::Listen(6465);
+
+	// A kliensre várunk: az emulátor gyorsabb a valós időnél, ezért sok próba kell.
+	TVCnet::WaitTries := 30000;
+	st := TVCnet::WaitNext(0);
+	r[3] := st;
+	n := TVCnet::ReplyLen;
+	r[4] := n;
+	p := TVCnet::Reply;
+	for i := 0 to n do
+		got[i] := p[i];
+
+	// Válasz: "TVC:" + amit kaptunk
+	for i := 0 to 4 do
+		answer[i] := prefix[i];
+	for i := 0 to n do
+		answer[4 + i] := got[i];
+	r[5] := TVCnet::Send(#answer, n + 4);
+
+	// Megvárjuk, hogy a kliens bontson (LAST); közben jöhet még üres DATA.
+	st := TVCnet::DATA;
+	while (st = TVCnet::DATA) do
+		st := TVCnet::WaitNext(0);
+	r[6] := st;
+
+	asm("
+test_done:
+	jr test_done
+	");
+end.

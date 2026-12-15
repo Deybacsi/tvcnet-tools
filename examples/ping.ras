@@ -1,0 +1,72 @@
+program Ping;
+/*
+  PING példa: ott van-e a TVCnet, és van-e WiFi-je.
+
+  - PING: kiírja a protokoll verziót és hogy hányszor kellett ismételni.
+  - STATUS: kiírja, csatlakozott-e a WiFi-hez, és ha igen, az IP címét.
+  - Ha nincs WiFi, kiírja, hogyan lehet telefonról beállítani.
+
+  A TVCnet a jobb oldali magnó aljzatban van (a gép hátulját nézve).
+*/
+@use "../unit/tvcnet"
+@use "console"
+
+var
+	st, i : byte;
+
+// A telefonos beállítás leírása, ha a TVCnet-nek nincs WiFi-je
+procedure WifiHelp();
+begin
+	Console::PrintLn("Nincs WiFi. Beallitas telefonrol:");
+	Console::PrintLn(" 1. csatlakozz a TVCnet nevu");
+	Console::PrintLn("    WiFi halozatra");
+	Console::PrintLn(" 2. nyisd meg: 10.0.0.1");
+	Console::PrintLn("Vagy futtasd a WIFI programot.");
+end;
+
+begin
+	// A vonal sebessége. A SPEED_FAST a leggyorsabb; ha a gépeden nem megy
+	// biztosan (a TVCnet BENCH programjának 5-ös pontja megmutatja), írd át
+	// SPEED_MEDIUM-ra vagy SPEED_SLOW-ra.
+	TVCnet::Speed := TVCnet::SPEED_FAST;
+
+	Console::Cls();
+	Console::PrintLn("TVCnet PING");
+	Console::NewLine();
+
+	// Minden program elején kell egy PING: ez a váltakozó bitet is beállítja.
+	st := TVCnet::Ping();
+	if (st <> TVCnet::OK) then
+	begin
+		Console::PrintLn("Nincs valasz a TVCnet-tol.");
+		Console::PrintLn("Benne van a jobb oldali");
+		Console::PrintLn("magno aljzatban?");
+	end
+	else
+	begin
+		Console::Print("Protokoll verzio: ");
+		Console::PrintNum(TVCnet::Version);
+		Console::NewLine();
+		Console::Print("Ismetlesek: ");
+		Console::PrintNum(TVCnet::Retries);
+		Console::NewLine();
+
+		st := TVCnet::Status();
+		if (st = TVCnet::OK) then
+		begin
+			if (TVCnet::WifiOn = 1) then
+			begin
+				Console::Print("WiFi: van, IP: ");
+				for i := 0 to 4 do
+				begin
+					Console::PrintNum(TVCnet::Ip[i]);
+					if (i < 3) then
+						Console::PutChar($2E);    // pont
+				end;
+				Console::NewLine();
+			end
+			else
+				WifiHelp();
+		end;
+	end;
+end.

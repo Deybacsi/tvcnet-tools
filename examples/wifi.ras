@@ -1,0 +1,78 @@
+program Wifi;
+/*
+  WIFI példa: WiFi hálózat beállítása a TVC-ről.
+
+  Bekéri a hálózat nevét és jelszavát, elküldi a TVCnet-nek (WIFI), aztán
+  másodpercenként lekérdezi az állapotot (STATUS), amíg a TVCnet csatlakozik,
+  legfeljebb 30 másodpercig. A TVCnet csak sikeres csatlakozás után menti el
+  a hálózatot, és bekapcsoláskor magától csatlakozik.
+
+  A hálózat nevében nem lehet vessző: a TVCnet az első vesszőnél választja
+  el a nevet a jelszótól.
+*/
+@use "../unit/tvcnet"
+@use "console"
+
+var
+	ssid : array[33] of byte;
+	pass : array[65] of byte;
+	st, i, n : byte;
+
+begin
+	TVCnet::Speed := TVCnet::SPEED_FAST;   // lásd a PING példában
+
+	Console::Cls();
+	Console::PrintLn("TVCnet WIFI beallitas");
+	Console::NewLine();
+
+	if (TVCnet::Ping() <> TVCnet::OK) then
+	begin
+		Console::PrintLn("Nincs valasz a TVCnet-tol.");
+		return();
+	end;
+
+	Console::Print("Halozat neve: ");
+	n := Console::ReadLine(#ssid, 32);
+	if ((n = 0) or (Console::Escaped = 1)) then
+		return();
+	Console::Print("Jelszo: ");
+	n := Console::ReadLine(#pass, 64);
+	if (Console::Escaped = 1) then
+		return();
+
+	st := TVCnet::Wifi(#ssid, #pass);
+	if (st <> TVCnet::OK) then
+	begin
+		Console::Print("Hiba: ");
+		Console::PrintNum(st);
+		Console::NewLine();
+		return();
+	end;
+
+	Console::Print("Csatlakozas");
+	// 30-szor kb. 1 másodperc (50 x 20 ms) várakozás, közben állapotkérdés.
+	for i := 0 to 30 do
+	begin
+		for n := 0 to 50 do
+			TVCnet::Pause20ms();
+		Console::PutChar($2E);    // pont: telik az idő
+		st := TVCnet::Status();
+		if ((st = TVCnet::OK) and (TVCnet::WifiOn = 1)) then
+		begin
+			Console::NewLine();
+			Console::Print("Sikerult, IP: ");
+			for n := 0 to 4 do
+			begin
+				Console::PrintNum(TVCnet::Ip[n]);
+				if (n < 3) then
+					Console::PutChar($2E);
+			end;
+			Console::NewLine();
+			return();
+		end;
+	end;
+	Console::NewLine();
+	Console::PrintLn("Nem sikerult csatlakozni.");
+	Console::PrintLn("Telefonrol is beallithato:");
+	Console::PrintLn("TVCnet WiFi halozat, 10.0.0.1");
+end.

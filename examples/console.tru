@@ -1,0 +1,247 @@
+/*
+  Console: egyszerű képernyő és billentyűzet a példaprogramokhoz
+  ==============================================================
+
+  A TVC operációs rendszerének szerkesztőjét (editor) és billentyűzet
+  meghajtóját hívja, így a kiírás görget, a sorbevitel szerkeszthető, mint
+  BASIC-ben.
+
+  Az operációs rendszer hívása (Operációs rendszer könyv, 4. fejezet):
+
+      rst $30         ; RST 30H
+      db  <kód>       ; a funkció kódja közvetlenül az RST után
+
+  A paraméterek a BC és a DE regiszterben mennek, a hibakód az A-ban jön
+  vissza (0 = rendben), az eredmény a DE-ben és a BC-ben. A HL, IX, IY
+  megmarad.
+
+  A használt funkciók:
+
+      05h  CLS         képernyő törlése
+      21h  ED CHOUT    egy karakter kiírása (C = a karakter)
+      A1h  ED CHIN     sorbevitel: a RETURN után karakterenként adja vissza a sort
+      24h  CFIX        megjegyzi a kurzor helyét: az ED CHIN csak az utána gépelt részt adja
+      91h  KBD CHIN    egy leütés (C = a kód); CTRL+ESC-re F5h hibakód
+      93h  KBD STATUS  van-e leütés (C = FFh: igen, 00h: nem). A könyv OCR-es
+                       szövegében 148 (94h) áll, de a ROM-ban a 93h a jó
+                       (a billentyűzet osztály 3. funkciója; freeTVC ROM szimbólumok).
+
+  Az ékezetes betűk a TVC karakterkészletében máshol vannak, mint a PC-n,
+  ezért a példák kiírásai ékezet nélküliek.
+*/
+Unit Console;
+
+var
+	ch : byte = 0;
+	// 1, ha a felhasználó CTRL+ESC-et nyomott (a GetKey() és a ReadLine() állítja)
+	Stop : byte = 0;
+	// 1, ha a ReadLine() ESC-cel ért véget
+	Escaped : byte = 0;
+	numBuf : array[6] of byte;
+
+
+/**
+Képernyő törlése (CLS).
+**/
+procedure Cls();
+begin
+	asm("
+	rst $30
+	db $05
+	");
+end;
+
+
+/**
+Egy karakter kiírása a kurzor helyére. A 0Dh a sor elejére, a 0Ah egy
+sorral lejjebb visz; új sorhoz mindkettő kell (NewLine).
+**/
+procedure PutChar(ch : global byte);
+begin
+	asm("
+	ld a,[Console_ch]       ;keep
+	ld c,a                  ;keep
+	rst $30
+	db $21
+	");
+end;
+
+
+/**
+Egy hálózatról jött byte kiírása, szűréssel: a CR, LF, backspace és a
+kiírható ASCII karakterek (20h-7Eh) mennek a képernyőre, a többi
+vezérlőkarakter (és pl. a Telnet FFh byte-jai) nem, mert a TVC szerkesztője
+azokat szerkesztési parancsként hajtaná végre.
+**/
+procedure PutFiltered(ch : global byte);
+begin
+	if ((ch >= $20) and (ch < $7F)) then
+		PutChar(ch)
+	else
+	if (ch = $0D) then
+		PutChar(ch)
+	else
+	if (ch = $0A) then
+		PutChar(ch)
+	else
+	if (ch = $08) then
+		PutChar(ch);
+end;
+
+
+/**
+Új sor: CR és LF.
+**/
+procedure NewLine();
+begin
+	PutChar($0D);
+	PutChar($0A);
+end;
+
+
+/**
+Egy 0-val lezárt szöveg kiírása.
+**/
+procedure Print(Str : pointer);
+var
+	i : byte;
+begin
+	i := 0;
+	while (Str[i] <> 0) do
+	begin
+		PutChar(Str[i]);
+		inc(i);
+	end;
+end;
+
+
+/**
+Szöveg kiírása, utána új sor.
+**/
+procedure PrintLn(Str : pointer);
+begin
+	Print(Str);
+	NewLine();
+end;
+
+
+/**
+Egy szám kiírása tízes számrendszerben, vezető nullák nélkül (0-65535).
+**/
+procedure PrintNum(Num : integer);
+var
+	n : byte;
+	d : integer;
+begin
+	// Jegyenként a numBuf-ba, hátulról előre, aztán fordítva ki.
+	// (A 0-nak is ki kell írnia egy jegyet, ezért az első jegy a cikluson kívül van.)
+	n := 0;
+	d := Num;
+	numBuf[n] := mod(d, 10) + $30;
+	d := d / 10;
+	inc(n);
+	while (d <> 0) do
+	begin
+		numBuf[n] := mod(d, 10) + $30;
+		d := d / 10;
+		inc(n);
+	end;
+	while (n <> 0) do
+	begin
+		dec(n);
+		PutChar(numBuf[n]);
+	end;
+end;
+
+
+/**
+Van-e leütés (1) vagy nincs (0). Nem vár.
+**/
+function KeyReady() : byte;
+begin
+	asm("
+	rst $30
+	db $93
+	ld a,c                  ;keep; FFh: van leütés, 00h: nincs
+	and 1
+	");
+end;
+
+
+/**
+Egy leütés kódja. Vár, amíg nincs leütés. CTRL+ESC-re 0-t ad, és a
+Console::Stop 1 lesz.
+**/
+function GetKey() : byte;
+begin
+	asm("
+	rst $30
+	db $91
+	or a                    ; A = hibakód
+	ld a,c                  ;keep
+	jr z,con_key_ok
+	ld a,1                  ;keep
+	ld [Console_Stop],a     ;keep
+	xor a
+con_key_ok:
+	");
+end;
+
+
+/**
+Egy sor bevitele a szerkesztővel (mint a BASIC INPUT). A RETURN-ig
+gépelhet a felhasználó, közben szerkeszthet is.<br/>
+<ul>
+<li>Buf: ide kerül a sor, 0-val lezárva (Max + 1 byte kell)</li>
+<li>Max: legfeljebb ennyi karakter kerül a Buf-ba, a többit eldobja</li>
+</ul>
+A sor hosszát adja vissza. ESC-re a Console::Escaped, CTRL+ESC-re a
+Console::Stop is 1 lesz.
+**/
+function ReadLine(Buf : pointer; Max : byte) : byte;
+var
+	n, done : byte;
+begin
+	n := 0;
+	done := 0;
+	Escaped := 0;
+	// CFIX (24h): az editor megjegyzi a kurzor helyét, így a sor elején álló
+	// kérdés (pl. "URL: ") nem kerül bele a beolvasott sorba.
+	asm("
+	rst $30
+	db $24
+	");
+	while (done = 0) do
+	begin
+		asm("
+		rst $30
+		db $A1
+		or a                    ; A = hibakód: CTRL+ESC
+		ld a,c                  ;keep
+		jr z,con_line_ok
+		ld a,1                  ;keep
+		ld [Console_Stop],a     ;keep
+		ld a,$1B                ;keep; mintha ESC jött volna
+con_line_ok:
+		ld [Console_ch],a       ;keep
+		");
+		if (ch = $0D) then
+			done := 1
+		else
+		if (ch = $1B) then
+		begin
+			Escaped := 1;
+			done := 1;
+		end
+		else
+		if (n < Max) then
+		begin
+			Buf[n] := ch;
+			inc(n);
+		end;
+	end;
+	Buf[n] := 0;
+	ReadLine := n;
+end;
+
+end.

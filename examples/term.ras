@@ -1,0 +1,78 @@
+program Term;
+/*
+  TERM példa: terminál a TVCnet Hayes modemjéhez (AT parancsok).
+
+  Amit begépelsz, a TERM paranccsal megy a TVCnet-nek; amit a TVCnet
+  válaszol (visszhang, OK, a BBS szövege), az a képernyőre kerül. Néhány
+  parancs:
+
+    ATI                 verzió és WiFi állapot
+    ATDbbs.example.com:23   kapcsolódás (a ':port' nélkül könyvjelző név)
+    +++                 vissza parancsmódba (előtte és utána 1 s szünet)
+    ATH                 bontás
+    AT&Ghttp://...      egy weboldal kiírása
+
+  Kilépés: CTRL+ESC. A leírás: a TVCnet repó PROTOKOLL.md "Hayes modem" fejezete.
+
+  Mivel a TVCnet magától nem szól, a program folyamatosan kérdez: ha nincs
+  begépelt karakter, üres TERM-mel kérdezi meg, van-e kiírnivaló.
+*/
+@use "../unit/tvcnet"
+@use "console"
+
+var
+	keys : array[64] of byte;
+	n, k, i, st : byte;
+	p : pointer;
+
+begin
+	TVCnet::Speed := TVCnet::SPEED_FAST;   // lásd a PING példában
+
+	Console::Cls();
+	Console::PrintLn("TVCnet terminal (Hayes AT)");
+	Console::PrintLn("Kilepes: CTRL+ESC");
+	Console::NewLine();
+
+	if (TVCnet::Ping() <> TVCnet::OK) then
+	begin
+		Console::PrintLn("Nincs valasz a TVCnet-tol.");
+		return();
+	end;
+
+	while (Console::Stop = 0) do
+	begin
+		// Az eddig leütött billentyűk összegyűjtése (a TVC billentyűzete a
+		// megszakításban olvas, ezért a kérések között gyűlnek a leütések).
+		n := 0;
+		while ((Console::KeyReady() = 1) and (n < 64)) do
+		begin
+			k := Console::GetKey();
+			if (Console::Stop = 0) then
+			begin
+				keys[n] := k;
+				inc(n);
+			end;
+		end;
+
+		// A leütések kimennek (vagy üres kérdés), a válasz a képernyőre.
+		st := TVCnet::Term(#keys, n);
+		if (st = TVCnet::NO_REPLY) then
+		begin
+			Console::PrintLn("Nincs valasz a TVCnet-tol.");
+			return();
+		end;
+		p := TVCnet::Reply;
+		i := 0;
+		while (i < TVCnet::ReplyLen) do
+		begin
+			// CR, LF, backspace és a kiírható karakterek mennek a képernyőre,
+			// a többi vezérlőkarakter (és a Telnet FFh byte-jai) nem.
+			Console::PutFiltered(p[i]);
+			inc(i);
+		end;
+
+		// Ha semmi nem történt, egy kis szünet, hogy ne terheljük a vonalat.
+		if ((n = 0) and (TVCnet::ReplyLen = 0)) then
+			TVCnet::Pause20ms();
+	end;
+end.

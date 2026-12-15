@@ -1,0 +1,153 @@
+program NanoSDTest;
+/*
+  Teszt: a NanoSD unit a freeTVC NanoSD emulációjával (az SD kártya egy
+  mappa a PC-n, ezt a tesztfuttató a végén meg is nézi).
+
+  Eredmények a 7000h-tól:
+
+    7000  Detect, 7001 Port, 7002 SdPresent
+    7003  Pwd, a szöveg a 7100h-tól
+    7004  MkDir TESZT, 7005 ChDir TESZT
+    7006  Create ADAT.BIN, 7007-700A a négy Write, 700B CloseWrite
+    700C  OpenRead ADAT.BIN, 700D-7010 FileSize, 7011-7012 a beolvasott
+          byte-ok száma, 7013 1, ha egyezik a kiírttal, 7014 CloseRead
+    7015  Create PROG.CAS (nyersen, CAS fejléccel), 7016 Write, 7017 CloseWrite
+    7018  OpenRead PROG.CAS, 7019-701A a méret (fejléc nélkül 36),
+          701B 1, ha a beolvasott byte-ok a fejléc utániak
+    701C  a TESZT könyvtár bejegyzéseinek száma, a bejegyzések a 7400h-tól
+    701D  Delete TORLES.BIN (egy előtte létrehozott 10 byte-os fájl)
+    701E  MkDir URES, 701F RmDir URES, 7020 RmDir TESZT (nem üres: hiba)
+    7021  ChDir ..
+*/
+@use "../unit/nanosd"
+
+var
+	r : array[64] of byte at $7000;
+	pwdBuf : array[128] of byte at $7100;
+	readBuf : array[256] of byte at $7200;
+	entries : array[256] of byte at $7400;
+	data : array[200] of byte;
+	cas : array[164] of byte;
+	nTeszt : string = "TESZT";
+	nAdat : string = "ADAT.BIN";
+	nProg : string = "PROG.CAS";
+	nUres : string = "URES";
+	nTorles : string = "TORLES.BIN";
+	nUp : string = "..";
+	i, n, k, same : byte;
+	count : integer;
+	p : pointer;
+
+begin
+	asm(" ei");
+	for i := 0 to 200 do
+		data[i] := i * 3 + 1;
+
+	r[0] := NanoSD::Detect();
+	r[1] := NanoSD::Port;
+	r[2] := NanoSD::SdPresent();
+	r[3] := NanoSD::Pwd(#pwdBuf);
+	r[4] := NanoSD::MkDir(#nTeszt);
+	r[5] := NanoSD::ChDir(#nTeszt);
+
+	// --- 200 byte nyersen, négy darabban (64, 64, 64, 8) -------------------
+	r[6] := NanoSD::Create(#nAdat, NanoSD::TYPE_RAW);
+	p := #data;
+	for k := 0 to 3 do
+	begin
+		r[7 + k] := NanoSD::Write(p, 64);
+		p := p + 64;
+	end;
+	r[$0A] := NanoSD::Write(p, 8);
+	r[$0B] := NanoSD::CloseWrite();
+
+	// --- Visszaolvasás ---------------------------------------------------------
+	r[$0C] := NanoSD::OpenRead(#nAdat);
+	for k := 0 to 4 do
+		r[$0D + k] := NanoSD::FileSize[k];
+	count := 0;
+	p := #readBuf;
+	n := NanoSD::ReadChunk(p);
+	while (n <> 0) do
+	begin
+		count := count + n;
+		p := p + n;
+		n := NanoSD::ReadChunk(p);
+	end;
+	r[$11] := lo(count);
+	r[$12] := hi(count);
+	same := 1;
+	for i := 0 to 200 do
+		if (readBuf[i] <> data[i]) then
+			same := 0;
+	r[$13] := same;
+	r[$14] := NanoSD::CloseRead();
+
+	// --- Egy .CAS nyersen, a saját fejlécével ------------------------------------
+	// 128 byte UPM fejléc (11h, rekordok, maradék), 16 byte programfejléc, 20 byte program
+	for i := 0 to 164 do
+		cas[i] := 0;
+	cas[0] := $11;
+	cas[2] := 1;
+	cas[4] := 36;
+	cas[$81] := 1;
+	cas[$82] := 20;
+	for i := 0 to 20 do
+		cas[$90 + i] := i + $40;
+	r[$15] := NanoSD::Create(#nProg, NanoSD::TYPE_RAW);
+	p := #cas;
+	n := 0;
+	// 164 byte: kétszer 64, aztán 36
+	for k := 0 to 2 do
+	begin
+		if (NanoSD::Write(p, 64) <> NanoSD::OK) then
+			n := 1;
+		p := p + 64;
+	end;
+	if (NanoSD::Write(p, 36) <> NanoSD::OK) then
+		n := 1;
+	r[$16] := n;
+	r[$17] := NanoSD::CloseWrite();
+	r[$18] := NanoSD::OpenRead(#nProg);
+	r[$19] := NanoSD::FileSize[0];
+	r[$1A] := NanoSD::FileSize[1];
+	n := NanoSD::ReadChunk(#readBuf);
+	same := 1;
+	if (n <> 36) then
+		same := 0;
+	for i := 0 to 36 do
+		if (readBuf[i] <> cas[128 + i]) then
+			same := 0;
+	r[$1B] := same;
+	NanoSD::CloseRead();
+
+	// --- Lista ----------------------------------------------------------------------
+	n := 0;
+	p := #entries;
+	k := NanoSD::ListFirst();
+	while (k = NanoSD::OK) do
+	begin
+		for i := 0 to 17 do
+			p[i] := NanoSD::Entry[i];
+		p := p + 17;
+		inc(n);
+		k := NanoSD::ListNext();
+	end;
+	r[$1C] := n;
+
+	// Törlés: egy külön fájlon, hogy a PROG.CAS megmaradjon (a futtató a
+	// PC oldalon megnézi, hogy a fejlécével együtt, változatlanul került-e ki).
+	NanoSD::Create(#nTorles, NanoSD::TYPE_RAW);
+	NanoSD::Write(#data, 10);
+	NanoSD::CloseWrite();
+	r[$1D] := NanoSD::Delete(#nTorles);
+	r[$1E] := NanoSD::MkDir(#nUres);
+	r[$1F] := NanoSD::RmDir(#nUres);
+	r[$21] := NanoSD::ChDir(#nUp);
+	r[$20] := NanoSD::RmDir(#nTeszt);
+
+	asm("
+test_done:
+	jr test_done
+	");
+end.

@@ -1,0 +1,104 @@
+program Get;
+/*
+  GET példa: egy weboldal (vagy szöveges fájl) letöltése és kiírása.
+
+  Bekér egy címet ("http://..." vagy "https://..."), vagy a TVCnet
+  weboldalán felvett könyvjelző nevét. Üres sorra a http://example.com/
+  oldalt tölti le. A tartalmat byte-onként olvassa a unit ReadByte()
+  függvényével, és kiírja; az ESC megszakítja.
+
+  A HTML-t nem alakítja át, úgy írja ki, ahogy jön.
+*/
+@use "../unit/tvcnet"
+@use "console"
+
+var
+	url : array[201] of byte;
+	// A '//' a TRSE szöveg konstansában elveszne, ezért karakterkóddal (47) áll.
+	defaultUrl : string = ("http:", 47, 47, "example.com/");
+	st, c, n : byte;
+	count : integer;
+
+begin
+	TVCnet::Speed := TVCnet::SPEED_FAST;   // lásd a PING példában
+
+	Console::Cls();
+	Console::PrintLn("TVCnet GET");
+	Console::NewLine();
+
+	if (TVCnet::Ping() <> TVCnet::OK) then
+	begin
+		Console::PrintLn("Nincs valasz a TVCnet-tol.");
+		return();
+	end;
+
+	// (A képernyő 32 karakter széles, a hosszabb sor eltörik.)
+	Console::PrintLn("Cim vagy konyvjelzo");
+	Console::PrintLn("(ures sor: example.com):");
+	n := Console::ReadLine(#url, 200);
+	if (Console::Escaped = 1) then
+		return();
+	if (n = 0) then
+		st := TVCnet::Get(#defaultUrl)
+	else
+		st := TVCnet::Get(#url);
+	if (st <> TVCnet::OK) then
+	begin
+		Console::Print("A GET nem indult, hiba: ");
+		Console::PrintNum(st);
+		Console::NewLine();
+		return();
+	end;
+
+	// A tartalom byte-onként. A ReadByte() maga kéri a következő darabot.
+	count := 0;
+	TVCnet::ReadBegin();
+	c := TVCnet::ReadByte();
+	while (TVCnet::ReadEof = 0) do
+	begin
+		// A szöveg sorvége LF (0Ah), a TVC szerkesztőjének CR LF kell.
+		// A többi vezérlőkaraktert és a 127 feletti byte-okat kihagyjuk.
+		if (c = $0A) then
+			Console::NewLine()
+		else
+		if ((c >= $20) and (c < $7F)) then
+			Console::PutChar(c);
+		inc(count);
+		// Az ESC-et a ReadByte() csak akkor figyeli, amikor adatra vár; ha
+		// folyamatosan jön az adat, itt nézzük meg.
+		if (TVCnet::EscPressed() = 1) then
+		begin
+			TVCnet::ReadEof := 1;
+			TVCnet::ReadStatus := TVCnet::ABORTED;
+		end
+		else
+			c := TVCnet::ReadByte();
+	end;
+
+	Console::NewLine();
+	if (TVCnet::ReadStatus = TVCnet::LAST) then
+	begin
+		Console::Print("-- vege, ");
+		Console::PrintNum(count);
+		Console::PrintLn(" byte --");
+	end
+	else
+	if (TVCnet::ReadStatus = TVCnet::ABORTED) then
+	begin
+		TVCnet::Close();
+		Console::PrintLn("-- megszakitva --");
+	end
+	else
+	if (TVCnet::ReadStatus = TVCnet::ERR_HTTP) then
+	begin
+		Console::Print("-- HTTP hiba: ");
+		Console::PrintNum(TVCnet::HttpStatus);
+		Console::PrintLn(" --");
+	end
+	else
+	begin
+		Console::Print("-- hiba: ");
+		Console::PrintNum(TVCnet::ReadStatus);
+		Console::PrintLn(" --");
+	end;
+end.

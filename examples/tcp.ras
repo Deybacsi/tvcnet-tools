@@ -1,0 +1,116 @@
+program Tcp;
+/*
+  TCP példa: közvetlen TCP kapcsolat, a Hayes modem nélkül.
+
+  Bekéri a "gép:port" címet (vagy a TVCnet weboldalán felvett könyvjelző
+  nevét), kapcsolódik (OPEN), és utána:
+  - amit begépelsz, a SEND-del megy ki (helyi visszhang nincs: a legtöbb
+    szerver maga küldi vissza, amit gépelsz);
+  - amit a túloldal küld, a NEXT-tel jön, és a képernyőre kerül.
+
+  Kilépés: CTRL+ESC (a kapcsolatot CLOSE bontja). Ha a túloldal bont, a
+  program is kilép.
+
+  Ez ugyanaz, amit a TERM példa az ATD paranccsal tud, csak itt a program
+  maga kezeli a kapcsolatot: így látszik, hogyan kell a unit OPEN, SEND,
+  NEXT és CLOSE hívását használni.
+*/
+@use "../unit/tvcnet"
+@use "console"
+
+var
+	host : array[101] of byte;
+	keys : array[64] of byte;
+	n, k, i, st, done : byte;
+	p : pointer;
+
+begin
+	TVCnet::Speed := TVCnet::SPEED_FAST;   // lásd a PING példában
+
+	Console::Cls();
+	Console::PrintLn("TVCnet TCP");
+	Console::NewLine();
+
+	if (TVCnet::Ping() <> TVCnet::OK) then
+	begin
+		Console::PrintLn("Nincs valasz a TVCnet-tol.");
+		return();
+	end;
+
+	Console::Print("gep:port: ");
+	n := Console::ReadLine(#host, 100);
+	if ((n = 0) or (Console::Escaped = 1)) then
+		return();
+
+	// Az OPEN csak elindítja a kapcsolódást; ha nem sikerül, a NEXT mondja meg.
+	st := TVCnet::Open(#host);
+	if (st <> TVCnet::OK) then
+	begin
+		Console::Print("Hiba: ");
+		Console::PrintNum(st);
+		Console::NewLine();
+		return();
+	end;
+	// (A képernyő 32 karakter széles, a hosszabb sor eltörik.)
+	Console::PrintLn("Kapcsolodas...");
+	Console::PrintLn("Kilepes: CTRL+ESC");
+
+	done := 0;
+	while (done = 0) do
+	begin
+		// Leütések gyűjtése, és küldés, ha volt
+		n := 0;
+		while ((Console::KeyReady() = 1) and (n < 64)) do
+		begin
+			k := Console::GetKey();
+			if (Console::Stop = 0) then
+			begin
+				keys[n] := k;
+				inc(n);
+			end;
+		end;
+		if (Console::Stop = 1) then
+			done := 1;
+		if (n <> 0) then
+		begin
+			// BUSY: tele a TVCnet küldési sora (4096 byte), később újra.
+			st := TVCnet::Send(#keys, n);
+			while (st = TVCnet::BUSY) do
+			begin
+				TVCnet::Pause20ms();
+				st := TVCnet::Send(#keys, n);
+			end;
+		end;
+
+		// Ami jött: DATA vagy LAST (a túloldal bontott); BUSY: most nincs semmi
+		st := TVCnet::Next(0);
+		if ((st = TVCnet::DATA) or (st = TVCnet::LAST)) then
+		begin
+			p := TVCnet::Reply;
+			i := 0;
+			while (i < TVCnet::ReplyLen) do
+			begin
+				Console::PutFiltered(p[i]);
+				inc(i);
+			end;
+		end;
+		if (st = TVCnet::LAST) then
+		begin
+			Console::NewLine();
+			Console::PrintLn("-- a tuloldal bontott --");
+			done := 1;
+		end
+		else
+		if ((st <> TVCnet::DATA) and (st <> TVCnet::BUSY)) then
+		begin
+			Console::NewLine();
+			Console::Print("-- hiba: ");
+			Console::PrintNum(st);
+			Console::PrintLn(" --");
+			done := 1;
+		end;
+		if (st = TVCnet::BUSY) then
+			TVCnet::Pause20ms();
+	end;
+	TVCnet::Close();
+end.
