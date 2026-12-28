@@ -1,0 +1,37 @@
+program UrlTest;
+/*
+  Az Url unit tesztprogramja: a tests/url_test.py a Base-t és a Ref-et írja be,
+  és az eredményeket olvassa vissza.
+*/
+@use "../unit/url"
+
+var
+	run : byte = 1;
+	web : byte = 0;
+	request : array[256] of byte;
+	site : array[256] of byte;
+	typed : array[256] of byte;
+
+begin
+	while (run = 1) do
+	begin
+		asm("
+ut_next:
+		");
+		Url::CopyStr(#Url::Ref, #typed);
+		Url::Resolve();
+		web := Url::IsWeb();
+		Url::Request();
+		Url::CopyStr(#Url::Ref, #request);
+		Url::SiteSheet();
+		Url::CopyStr(#Url::Ref, #site);
+		asm("
+ut_mid:
+		");
+		Url::CopyStr(#typed, #Url::Ref);
+		Url::FromTyped();
+		asm("
+ut_done:
+		");
+	end;
+end.

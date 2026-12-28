@@ -1,0 +1,14 @@
+---
+8tml: 1
+title: Kezdőlap
+case: mixed
+bg: blue
+border: blue
+text: lightgrey
+h1: white center reverse
+h2: yellow
+link: white
+---
+# VVV 0.3
+
+<center>8TML böngésző a TV-Computerre

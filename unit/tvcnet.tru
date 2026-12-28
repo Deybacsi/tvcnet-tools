@@ -100,6 +100,7 @@ var
 	const CMD_GET : byte = $10;
 	const CMD_NEXT : byte = $11;
 	const CMD_CLOSE : byte = $12;
+	const CMD_INFO : byte = $13;      // az 5-ös protokoll verziótól
 	const CMD_OPEN : byte = $20;
 	const CMD_SEND : byte = $21;
 	const CMD_LISTEN : byte = $22;    // a 3-as protokoll verziótól
@@ -146,8 +147,14 @@ var
 	JobState : byte = 0;          // a futó feladat állapota (NONE, BUSY, OK, DATA, LAST vagy hiba)
 	TotalLen : array[4] of byte;  // a letöltés teljes hossza, alsó byte először; FFh FFh FFh FFh: nem ismert
 
-	// ERR_HTTP után a szerver HTTP státuszkódja, pl. 404.
+	// ERR_HTTP és Info() után a szerver HTTP státuszkódja, pl. 404.
 	HttpStatus : integer = 0;
+
+	// Info() után: a tartalom típusa (kisbetűs, nincs 0-val lezárva) és hossza,
+	// és a végső cím (0-val lezárva). A következő kérésig érvényesek.
+	TypeLen : byte = 0;
+	TypeText : pointer;
+	FinalUrl : pointer;
 
 	// ----------------------------------------------------------------
 	// A kényelmi réteg (L3) saját állapotai: nem a TVCnet-től jönnek
@@ -171,7 +178,13 @@ var
 	GotLen : integer = 0;
 
 	// Belső munkaterület a kérések összerakásához (WIFI, NEXT)
+	// (TVCNET_WORK_LOW: a ROM szöveges képernyőmásolata helyén, így nem foglal
+	// helyet a programban. Csak egy kérés összerakása alatt van használatban.)
+@ifdef TVCNET_WORK_LOW
+	work : array[256] of byte at $0100;
+@else
 	work : array[256] of byte;
+@endif
 
 
 /**
@@ -928,6 +941,38 @@ begin
 		HttpStatus := HttpStatus * 256 + Reply[0];
 	end;
 	Next := st;
+end;
+
+
+/**
+INFO: mit mondott a szerver az utolsó GET-re (átirányítások után). A letöltés
+közben és utána is kérdezhető, a következő GET, OPEN vagy LISTEN-ig.<br/>
+OK esetén kitölti a HttpStatus, TypeLen, TypeText és FinalUrl változót. A
+FinalUrl üres, ha a cím nem fért el a válaszban.<br/>
+<ul>
+<li>BUSY: a szerver még nem válaszolt</li>
+<li>NONE: nem volt GET, vagy nem jött rá válasz</li>
+<li>ERR_UNKNOWN: régi firmware (az 5-ös protokoll verzió előtt)</li>
+</ul>
+**/
+function Info() : byte;
+var
+	st, n : byte;
+begin
+	st := Cmd(CMD_INFO, 0, 0);
+	TypeLen := 0;
+	if ((st = OK) and (ReplyLen >= 3)) then
+	begin
+		HttpStatus := Reply[1];
+		HttpStatus := HttpStatus * 256 + Reply[0];
+		TypeLen := Reply[2];
+		TypeText := Reply + 3;
+		FinalUrl := TypeText + TypeLen;
+		// a válasz után az ellenőrzőösszeg állt, arra már nincs szükség
+		n := ReplyLen;
+		Reply[n] := 0;
+	end;
+	Info := st;
 end;
 
 

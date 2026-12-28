@@ -1,0 +1,340 @@
+/*
+  Config: könyvjelzők és a kezdőoldal
+  ===================================
+
+  A beállítás egy szöveg, soronként egy bejegyzés; ugyanígy áll a memóriában
+  és a TVCnet fájltárolójában (VVV.CFG):
+
+      H:<cím>             az induláskor megnyíló oldal
+      B:<cím> <név>       egy könyvjelző (a címben nincs szóköz)
+
+  Régi TVCnet firmware-rel (4-es protokoll előtt) nincs fájltároló: ilyenkor
+  a könyvjelzők csak kikapcsolásig maradnak meg.
+
+  Előtte: @use "tvcnet", "tvcflash", "url"
+*/
+Unit Config;
+
+var
+	const SIZE : integer = 1536;
+	text : array[1537] of byte;    // 0-val lezárva
+	len : integer = 0;
+	p : pointer;
+	q : pointer;
+	e : pointer;
+	Line : integer = 0;            // FindLine: a talált sor eleje
+	fileName : string = "VVV.CFG";
+
+
+/**
+A beállítások beolvasása.
+**/
+procedure Load();
+var
+	n, go : byte;
+begin
+	len := 0;
+	if (TVCflash::Detect() = TVCflash::OK) then
+		if (TVCflash::OpenRead(#fileName) = TVCflash::OK) then
+		begin
+			go := 1;
+			while (go = 1) do
+			begin
+				p := #text;
+				p := p + len;
+				n := TVCflash::ReadChunk(p);
+				len := len + n;
+				if ((n = 0) or (len > 1280)) then
+					go := 0;
+			end;
+		end;
+	text[len] := 0;
+end;
+
+
+/**
+Mentés; 1: rendben.
+**/
+function Save() : byte;
+var
+	n, r, st : byte;
+	left : integer;
+begin
+	r := 0;
+	st := TVCflash::Create(#fileName, 0);
+	left := len;
+	p := #text;
+	while ((st = TVCflash::OK) and (left <> 0)) do
+	begin
+		n := 238;
+		if (left < 238) then
+			n := lo(left);
+		st := TVCflash::Write(p, n);
+		p := p + n;
+		left := left - n;
+	end;
+	if (st = TVCflash::OK) then
+	begin
+		st := TVCflash::CloseWrite();
+		r := 1;
+	end;
+	Save := r;
+end;
+
+
+/**
+A From helytől a következő Kind ('B' vagy 'H') kezdetű sor. A Line a sor
+helye a szövegben; 0: nincs több.
+**/
+function FindLine(From : integer; Kind : byte) : byte;
+var
+	r, c : byte;
+begin
+	r := 2;
+	while (r = 2) do
+	begin
+		if (From >= len) then
+			r := 0
+		else
+		begin
+			p := #text;
+			p := p + From;
+			if ((p[0] = Kind) and (p[1] = 58)) then
+			begin
+				Line := From;
+				r := 1;
+			end
+			else
+			begin
+				c := 1;
+				while ((c <> 10) and (c <> 0)) do
+				begin
+					c := p[0];
+					p := p + 1;
+					From := From + 1;
+				end;
+			end;
+		end;
+	end;
+	FindLine := r;
+end;
+
+
+/**
+A From helyen lévő sor utáni sor helye.
+**/
+function After(From : integer) : integer;
+var
+	c : byte;
+begin
+	p := #text;
+	p := p + From;
+	c := 1;
+	while ((c <> 10) and (c <> 0)) do
+	begin
+		c := p[0];
+		p := p + 1;
+		From := From + 1;
+	end;
+	After := From;
+end;
+
+
+/**
+A Line sor címe egyezik-e az Addr szöveggel (1).
+**/
+function sameUrl(Addr : pointer) : byte;
+var
+	i, c, d, r : byte;
+begin
+	p := #text;
+	p := p + Line;
+	p := p + 2;
+	r := 2;
+	i := 0;
+	while (r = 2) do
+	begin
+		c := p[i];
+		d := Addr[i];
+		if (d = 0) then
+		begin
+			r := 0;
+			if (c <= 32) then
+				r := 1;
+		end
+		else
+		if (c <> d) then
+			r := 0;
+		inc(i);
+	end;
+	sameUrl := r;
+end;
+
+
+/**
+A Line sor törlése.
+**/
+procedure cutLine();
+var
+	c : byte;
+	n : integer;
+begin
+	n := After(Line);
+	q := #text;
+	q := q + Line;
+	p := #text;
+	p := p + n;
+	n := n - Line;
+	len := len - n;
+	c := 1;
+	while (c <> 0) do
+	begin
+		c := p[0];
+		q[0] := c;
+		p := p + 1;
+		q := q + 1;
+	end;
+end;
+
+
+/**
+Az Addr című könyvjelző keresése: 1, ha megvan (a Line a helye).
+**/
+function HasMark(Addr : pointer) : byte;
+var
+	r : byte;
+	at_ : integer;
+begin
+	r := 2;
+	at_ := 0;
+	while (r = 2) do
+	begin
+		if (FindLine(at_, 66) = 0) then
+			r := 0
+		else
+		begin
+			if (sameUrl(Addr) = 1) then
+				r := 1
+			else
+				at_ := After(Line);
+		end;
+	end;
+	HasMark := r;
+end;
+
+
+/**
+Szöveg a beállítások végére; a hely már ellenőrizve van.
+**/
+procedure append(S : pointer);
+var
+	i, c : byte;
+begin
+	i := 0;
+	c := S[0];
+	while (c <> 0) do
+	begin
+		q[0] := c;
+		q := q + 1;
+		len := len + 1;
+		inc(i);
+		c := S[i];
+	end;
+end;
+
+
+/**
+Új sor: Kind, cím, és ha a Name nem üres, a név. 1: elfért.
+**/
+function AddLine(Kind : byte; Addr, Name : pointer) : byte;
+var
+	r, i, j : byte;
+	w : integer;
+begin
+	r := 0;
+	i := 0;
+	while (Addr[i] <> 0) do
+		inc(i);
+	j := 0;
+	while (Name[j] <> 0) do
+		inc(j);
+	w := len + i;
+	w := w + j;
+	w := w + 4;
+	if (w < SIZE) then
+	begin
+		q := #text;
+		q := q + len;
+		q[0] := Kind;
+		q := q + 1;
+		q[0] := 58;
+		q := q + 1;
+		len := len + 2;
+		append(Addr);
+		if (j <> 0) then
+		begin
+			q[0] := 32;
+			q := q + 1;
+			len := len + 1;
+			append(Name);
+		end;
+		q[0] := 10;
+		q := q + 1;
+		q[0] := 0;
+		len := len + 1;
+		r := 1;
+	end;
+	AddLine := r;
+end;
+
+
+/**
+Az Addr könyvjelző törlése; 1: volt ilyen.
+**/
+function RemoveMark(Addr : pointer) : byte;
+var
+	r : byte;
+begin
+	r := HasMark(Addr);
+	if (r = 1) then
+		cutLine();
+	RemoveMark := r;
+end;
+
+
+/**
+A kezdőoldal beállítása; üres Addr: a beépített kezdőlap.
+**/
+procedure SetStart(Addr : pointer);
+begin
+	if (FindLine(0, 72) = 1) then
+		cutLine();
+	q := #text;
+	q := q + len;
+	if (Addr[0] <> 0) then
+		AddLine(72, Addr, q);
+end;
+
+
+/**
+A Line sor címe a To_ pufferbe.
+**/
+procedure CopyUrl(To_ : pointer);
+var
+	i, c : byte;
+begin
+	p := #text;
+	p := p + Line;
+	p := p + 2;
+	i := 0;
+	c := p[0];
+	while (c > 32) do
+	begin
+		To_[i] := c;
+		inc(i);
+		c := p[i];
+	end;
+	To_[i] := 0;
+end;
+
+end.

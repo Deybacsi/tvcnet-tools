@@ -1,0 +1,479 @@
+/*
+  Screen: 40x24 karakteres, 4 színű képernyő a TVC bittérképén
+  ============================================================
+
+  A TVC 4 színű módjában egy sor 256 képpont (64 byte), a kép 240 sor. Egy
+  karakter itt 6x10 képpont, így 40 oszlop (240 képpont, 60 byte) és 24 sor
+  fér ki; a bal és a jobb szélen 2-2 byte (8 képpont) üres.
+
+  Egy byte 4 képpont: a felső 4 bit a színindexek 0. bitje, az alsó 4 az 1.
+  bitje. Két karakter 12 képpont, vagyis pontosan 3 byte, ezért a rajzoló
+  mindig karakterpárokkal dolgozik:
+
+      1. byte: A betű 1-4. képpontja
+      2. byte: A betű 5-6., B betű 1-2. képpontja
+      3. byte: B betű 3-6. képpontja
+
+  A betűk 6 bitjéből egy 256 byte-os táblázat (nibbles) adja a kész byte-ot
+  mindkét bitsíkra: a 4 x 64 elem a fenti négy darab. A szín ezután egy ÉS
+  (a színindex mintája: 00h, F0h, 0Fh vagy FFh), az inverz egy KIZÁRÓ VAGY.
+  A háttér mindig a paletta 0. színe.
+
+  A videó memória és az U2 memória ugyanazon a helyen van (8000h-BFFFh). Az
+  oldal kész sorai az U2-ben vannak, ezért a sor előbb egy kis pufferbe
+  kerül, és csak a rajzolás idejére lapozzuk be a képet.
+
+  Egy sor formája (mint a C64-es VVV pool egységében):
+      [n] [n karakter] [k] [k x (oszlop, szín)] [a sor hossza]
+  A karakter 7. bitje az inverz, a szín a 8TML színe (0-15).
+*/
+Unit Screen;
+
+var
+	const ROWS : byte = 24;
+	const COLS : byte = 40;
+
+	// A sor kibontva: 40 karakter, utána 40 színminta (egymás után kell állniuk)
+	cells : array[80] of byte;
+	// A 8TML színeihez (0-15) a színindex mintája; a SetColors() tölti ki
+	pattern : array[16] of byte;
+	indexPattern : array[4] of byte = ($00, $F0, $0F, $FF);
+
+	rowAddr : integer = 0;         // Unpack: a sor címe az U2-ben, 0: üres sor
+	rowNo : byte = 0;              // DrawCells: a képernyő sora (0-23)
+	pairs : byte = 0;
+	cellPtr : integer = 0;
+	dest : integer = 0;
+
+	// A betűk 6 bitjéből kész byte-ok; laphatáron kell állnia
+	nibbles : array[256] of byte at $7F00;
+
+
+/**
+A nibbles táblázat kitöltése. A program elején egyszer kell hívni.
+**/
+procedure Init();
+var
+	i, n : byte;
+begin
+	for i := 0 to 64 do
+	begin
+		n := i >> 2;
+		nibbles[i] := n | (n << 4);
+		n := (i & 3) << 2;
+		nibbles[i + 64] := n | (n << 4);
+		n := i >> 4;
+		nibbles[i + 128] := n | (n << 4);
+		n := i & 15;
+		nibbles[i + 192] := n | (n << 4);
+	end;
+end;
+
+
+/**
+Üres képernyő (a paletta 0. színe).
+**/
+procedure Clear();
+begin
+	asm("
+	ld a,($0003)            ;keep
+	push af
+	and $DF
+	ld ($0003),a            ;keep
+	out ($02),a
+	ld hl,$8000             ;keep
+	ld de,$8001             ;keep
+	ld bc,15359             ;keep
+	ld (hl),0               ;keep
+	ldir
+	pop af
+	ld ($0003),a            ;keep
+	out ($02),a
+	");
+end;
+
+
+/**
+A rowAddr címen lévő sor kibontása a cells-be (0: üres sor).
+**/
+procedure Unpack(rowAddr : global integer);
+begin
+	asm("
+	; --- a sor kibontása a cells-be ---------------------------------------
+	ld de,Screen_cells      ;keep
+	ld hl,[Screen_rowAddr]  ;keep
+	ld a,h                  ;keep
+	or l
+	jr z,sc_n_done          ; A = 0: üres sor
+	ld a,(hl)               ;keep
+	inc hl
+	or a
+	jr z,sc_n_done
+	ld c,a                  ;keep
+	ld b,0                  ;keep
+	ldir
+sc_n_done:
+	ld c,a                  ;keep; n
+	ld a,40                 ;keep
+	sub c
+	jr z,sc_colors
+	ld b,a                  ;keep
+	ld a,$20                ;keep
+sc_pad:
+	ld (de),a               ;keep
+	inc de
+	djnz sc_pad
+sc_colors:
+	; DE a színminták elején; HL a [k]-n
+	ld a,c                  ;keep
+	or a
+	jr z,sc_unpacked        ; csak szóköz: nincs szín
+	ld a,(hl)               ;keep
+	or a
+	jr z,sc_unpacked
+	inc hl
+	ld c,a                  ;keep; a hátralévő szakaszok
+sc_run:
+	ld b,(hl)               ;keep; a szakasz első oszlopa
+	inc hl
+	ld a,(hl)               ;keep; a színe
+	inc hl
+	push hl
+	ld hl,Screen_pattern    ;keep
+	add a,l
+	ld l,a                  ;keep
+	jr nc,sc_run_nc
+	inc h
+sc_run_nc:
+	ld a,(hl)               ;keep
+	pop hl
+	push af
+	ld a,40                 ;keep; az utolsó szakasz a sor végéig tart
+	dec c
+	jr z,sc_run_last
+	ld a,(hl)               ;keep; a következő kezdetéig
+sc_run_last:
+	sub b
+	ld b,a                  ;keep
+	pop af
+	inc b
+	dec b
+	jr z,sc_run_next
+sc_run_fill:
+	ld (de),a               ;keep
+	inc de
+	djnz sc_run_fill
+sc_run_next:
+	inc c
+	dec c
+	jr nz,sc_run
+sc_unpacked:
+	");
+end;
+
+
+/**
+A cells tartalmának kirajzolása a rowNo. képernyősorba.
+**/
+procedure DrawCells(rowNo : global byte);
+begin
+	asm("
+	; --- a cél: 8000h + sor * 640 + 2 -------------------------------------
+	ld a,[Screen_rowNo]     ;keep
+	ld h,a                  ;keep
+	ld l,0                  ;keep
+	srl h
+	rr l
+	ld d,h                  ;keep
+	ld e,l                  ;keep
+	add hl,hl
+	add hl,hl
+	add hl,de
+	ld de,$8002             ;keep
+	add hl,de
+	ld [Screen_dest],hl     ;keep
+	ld hl,Screen_cells      ;keep
+	ld [Screen_cellPtr],hl  ;keep
+	ld a,20                 ;keep
+	ld [Screen_pairs],a     ;keep
+	; A másik regiszterkészletet a megszakítás elronthatja, ezért egy sor
+	; idejére (kb. 1 képkocka) tiltva van.
+	di
+	ld a,($0003)            ;keep
+	push af
+	and $DF
+	ld ($0003),a            ;keep
+	out ($02),a
+
+sc_pair:
+	ld hl,[Screen_cellPtr]  ;keep
+	ld b,(hl)               ;keep; A betű
+	inc hl
+	ld c,(hl)               ;keep; B betű
+	inc hl
+	ld [Screen_cellPtr],hl  ;keep
+	ld a,b                  ;keep
+	cp $20
+	jr nz,sc_glyphs
+	ld a,c                  ;keep
+	cp $20
+	jp z,sc_blank
+sc_glyphs:
+	; a színek és az inverz az utasításokba írva
+	ld de,38                ;keep
+	add hl,de
+	ld a,(hl)               ;keep
+	ld [sc_xa0+1],a         ;keep
+	ld [sc_xa1+1],a         ;keep
+	inc hl
+	ld a,(hl)               ;keep
+	ld [sc_xb0+1],a         ;keep
+	ld [sc_xb1+1],a         ;keep
+	ld a,b                  ;keep
+	rlca
+	sbc a,a
+	ld [sc_ra0+1],a         ;keep
+	and $CC
+	ld [sc_ra1+1],a         ;keep
+	ld a,c                  ;keep
+	rlca
+	sbc a,a
+	ld [sc_rb1+1],a         ;keep
+	and $33
+	ld [sc_rb0+1],a         ;keep
+	; a B betű képe: HL', a táblázat: B', sorszámláló: D'
+	ld a,c                  ;keep
+	call sc_glyph
+	push hl
+	exx
+	pop hl
+	ld b,$7F                ;keep
+	ld d,10                 ;keep
+	exx
+	; az A betű képe: DE, a táblázat: B, a cél: HL
+	ld a,b                  ;keep
+	call sc_glyph
+	ex de,hl
+	ld hl,[Screen_dest]     ;keep
+	ld b,$7F                ;keep
+sc_line:
+	ld a,(de)               ;keep
+	inc de
+	ld c,a                  ;keep
+	ld a,(bc)               ;keep
+sc_ra0:
+	xor 0
+sc_xa0:
+	and 0
+	ld (hl),a               ;keep
+	inc l
+	set 6,c
+	ld a,(bc)               ;keep
+sc_ra1:
+	xor 0
+sc_xa1:
+	and 0
+	exx
+	ld e,a                  ;keep
+	ld a,(hl)               ;keep
+	inc hl
+	or $80
+	ld c,a                  ;keep
+	ld a,(bc)               ;keep
+sc_rb0:
+	xor 0
+sc_xb0:
+	and 0
+	or e
+	exx
+	ld (hl),a               ;keep
+	inc l
+	exx
+	set 6,c
+	ld a,(bc)               ;keep
+sc_rb1:
+	xor 0
+sc_xb1:
+	and 0
+	exx
+	ld (hl),a               ;keep
+	ld a,l                  ;keep
+	add a,62
+	ld l,a                  ;keep
+	jr nc,sc_line_nc
+	inc h
+sc_line_nc:
+	exx
+	dec d
+	exx
+	jp nz,sc_line
+sc_pair_next:
+	ld hl,[Screen_dest]     ;keep
+	inc hl
+	inc hl
+	inc hl
+	ld [Screen_dest],hl     ;keep
+	ld hl,Screen_pairs      ;keep
+	dec (hl)
+	jp nz,sc_pair
+	pop af
+	ld ($0003),a            ;keep
+	out ($02),a
+	ei
+	jp sc_row_end
+
+; két szóköz: csak háttér
+sc_blank:
+	ld hl,[Screen_dest]     ;keep
+	ld de,62                ;keep
+	xor a
+	ld b,10                 ;keep
+sc_blank_l:
+	ld (hl),a               ;keep
+	inc l
+	ld (hl),a               ;keep
+	inc l
+	ld (hl),a               ;keep
+	add hl,de
+	djnz sc_blank_l
+	jr sc_pair_next
+
+; A = karakter -> HL = a képe (Font6_glyphs + 10 * kód); DE-t elrontja
+sc_glyph:
+	and $7F
+	ld l,a                  ;keep
+	ld h,0                  ;keep
+	add hl,hl
+	ld d,h                  ;keep
+	ld e,l                  ;keep
+	add hl,hl
+	add hl,hl
+	add hl,de
+	ld de,Font6_glyphs      ;keep
+	add hl,de
+	ret
+sc_row_end:
+	");
+end;
+
+
+/**
+Egy sor kirajzolása: a rowAddr címen lévő sor a rowNo. képernyősorba.
+**/
+procedure DrawRow(Addr : integer; Row : byte);
+begin
+	Unpack(Addr);
+	DrawCells(Row);
+end;
+
+
+/**
+A kép egy sorral feljebb (az alsó sort utána ki kell rajzolni).
+**/
+procedure ScrollUp();
+begin
+	asm("
+	ld a,($0003)            ;keep
+	push af
+	and $DF
+	ld ($0003),a            ;keep
+	out ($02),a
+	ld hl,$8280             ;keep
+	ld de,$8000             ;keep
+	ld bc,14720             ;keep
+sc_up:
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	ldi
+	jp pe,sc_up
+	pop af
+	ld ($0003),a            ;keep
+	out ($02),a
+	");
+end;
+
+
+/**
+A kép egy sorral lejjebb (a felső sort utána ki kell rajzolni).
+**/
+procedure ScrollDown();
+begin
+	asm("
+	ld a,($0003)            ;keep
+	push af
+	and $DF
+	ld ($0003),a            ;keep
+	out ($02),a
+	ld hl,$B97F             ;keep
+	ld de,$BBFF             ;keep
+	ld bc,14720             ;keep
+sc_down:
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	ldd
+	jp pe,sc_down
+	pop af
+	ld ($0003),a            ;keep
+	out ($02),a
+	");
+end;
+
+end.

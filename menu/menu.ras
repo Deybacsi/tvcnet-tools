@@ -1,24 +1,29 @@
 program Menu;
 /*
-  TVCnet menü: a TVCnet-be épített programok indítója
-  ====================================================
+  TVCnet menü: a TVCnet tárolójában lévő programok indítója
+  =========================================================
 
-  Ezt a programot a TVC a sima LOAD paranccsal tölti be: a TVCnet a motor
-  bekapcsolásából látja, hogy LOAD jött, és magnóként lejátssza (a firmware
-  tape_player.cpp-je). Mivel a magnó formátum lassú (kb. 250 byte/s), a menü
-  kicsi; a kiválasztott programot már a TVCnet gyors vonalán (2-es mód,
-  kb. 1,3 KB/s) tölti be a memóriába, és úgy indítja el, mintha a ROM LOAD-ja
+  A TVC a LOAD parancsra a TVCnet kis betöltőjét kapja meg magnóként (a
+  firmware tvc/boot.asm-je), az tölti be ezt a programot a TVCnet gyors
+  vonalán (2-es mód, kb. 1,3 KB/s). A menü a kiválasztott programot ugyanezen
+  a vonalon tölti be a memóriába, és úgy indítja el, mintha a ROM LOAD-ja
   töltötte volna be.
 
   A programok listája egy GET: http://127.0.0.1/programs. Ezt a címet a
   firmware helyben szolgálja ki, a hálózatra nem megy ki, így WiFi nélkül is
-  működik. A válasz soronként:
+  működik. A válasz soronként (a TVC karakterkódjaival, ékezetesen):
 
-      TVCnet;<firmware verzió>;<WiFi neve, vagy üres>
-      <fájl>;<méret>;<név>;<leírás>      (programonként egy sor)
+      TVCnet;<firmware verzió>;<WiFi neve>;<jelerősség, dBm>;<idő>
+      <fájl, 12 karakter>;<méret, 5 jegy>   (programonként egy 19 byte-os sor)
+
+  A WiFi neve és a jelerősség üres, ha nincs kapcsolat; az idő
+  (ÉÉÉÉ-HH-NN ÓÓ:PP:MM) üres, amíg a TVCnet nem kapott időt a hálózatról.
 
   Egy program: GET http://127.0.0.1/cas/<fájl>, a teljes CAS fájl (128 byte
-  CAS fejléc, 16 byte programfejléc, a program).
+  CAS fejléc, 16 byte programfejléc, a program). Amelyik nem fér el a menü
+  mellett a memóriában (kb. 16 KB felett), azt a ROM LOAD-ja tölti be: a GET
+  http://127.0.0.1/tape/<fájl> után a TVCnet a következő LOAD-ra ezt játssza
+  le magnóként. Ez kb. négyszer lassabb, de a menü helyére is tölt.
 
   A betöltés úgy megy, mint a ROM LOAD-ja (a TVCnet repó esp32s3/programs/README.md;
   a címek a 2.2-es ROM-éi, a 2.1-ben ugyanezek, az 1.2-ben mások):
@@ -37,13 +42,30 @@ program Menu;
   alapján, így minden ROM-mal megy, amelyben a LOAD így néz ki. Ha nem
   találja, kiírja: „Ismeretlen ROM”.
 
-  A képernyő: a TVCnet burkolatának színei, kék alapon fehér betűk. A paletta
-  (60h-63h port) a 4 színű módban: 0 kék (háttér), 1 fehér, 2 sárga, 3
-  szürke. Kilépéskor és indítás előtt a ROM alap palettája áll vissza.
+  A képernyő: kék alap, fehér betűk. A paletta (60h-63h port) a 4 színű
+  módban: 0 kék (háttér), 1 fehér, 2 sárga, 3 világoskék. Felül a nagy
+  TVCnet felirat és a TVC házának ferde szellőzőrései, alul az állapotsor:
+  WiFi, jelerősség, IP cím, óra. A felirat, a rések, az oszlopok és a nyilak
+  a menü saját karakterei (A0h-C1h). Kilépéskor és indítás előtt a ROM alap
+  palettája áll vissza.
 
-  Kezelés: fel/le nyíl vagy a program száma, ENTER: indítás, ESC: vissza a
-  BASIC-be.
+  A kiírás közvetlenül a képernyőmemóriába megy (videoChar), mert a ROM
+  kiírója képpontonként rajzol, és látszana, ahogy a menü kirajzolódik.
+
+  Az óra kérés nélkül jár: a TVC 50 Hz-es megszakításait számolja. Éjfélkor
+  (és az R billentyűre) a menü újra lekéri a listát, vele az időt.
+
+  A programok névsorban jönnek; 13 fér ki egyszerre, a többihez a lista
+  görget. Programot a TVCnet weboldalán vagy a PCnet PC-s részével lehet
+  feltölteni.
+
+  Kezelés: fel/le nyíl, ENTER: indítás, I: a TVCnet adatai, R: frissítés,
+  ESC: vissza a BASIC-be.
+
+  Az ékezetes betűk kódja: Á 80h, É 81h, Í 82h, Ó 83h, Ö 84h, Ő 85h, Ú 86h,
+  Ü 87h, Ű 88h, a kisbetűké 10h-val nagyobb (á 90h ... ű 98h).
 */
+@define TVCNET_WORK_LOW 1
 @use "../unit/tvcnet"
 @use "../examples/console"
 
@@ -52,40 +74,133 @@ var
 	// megy (lásd a README Buktatók részét).
 	listUrl : string = ("http:", 47, 47, "127.0.0.1", 47, "programs");
 	casUrl : string = ("http:", 47, 47, "127.0.0.1", 47, "cas", 47);
-	// A freeTVC-s teszthez: helyi HTTP szerver a 8085-ös porton (build.sh test)
-	testListUrl : string = ("http:", 47, 47, "127.0.0.1", 58, "8085", 47, "programs");
-	testCasUrl : string = ("http:", 47, 47, "127.0.0.1", 58, "8085", 47, "cas", 47);
-	testMode : byte = 0;
+	tapeUrl : string = ("http:", 47, 47, "127.0.0.1", 47, "tape", 47);
 
-	const MAXPROG : byte = 12;
-	const WIDTH : byte = 31;       // egy sor hossza (a 32 oszlopból)
-	const LISTROW : byte = 6;      // az első program sora
-	const ABOUTROW : byte = 19;    // a kiválasztott program leírása
-	const KEYROW : byte = 21;      // a billentyűk sora
-	const TOO_BIG : byte = $FC;    // download(): a program nem fér el
+	// Szövegek ékezettel
+	txInfo : string = ("TVCnet adatai");
+	txKeys : string = ("ENTER ind", $92, "t  I adatok  R ", $96, "jra");
+	txKeys2 : string = ("ESC vissza a BASIC-be");
+	txAnyKey : string = ("Egy billenty", $98, 58, " vissza");
+	txRetry : string = ("B", $90, "rmi", 58, " ", $96, "jra   ESC", 58, " BASIC");
+	txWait : string = ("Egy pillanat...");
+	txNoWifi : string = ("WiFi: nincs kapcsolat");
+	txPhone : string = ("Telefonnal: TVCnet, 10.0.0.1");
+	txNoReply : string = ("A TVCnet nem v", $90, "laszol.");
+	txNoList : string = ("Nincs program a TVCnet-ben.");
+	txUpload : string = ("T", $94, "lts fel egyet a weboldalon", 58);
+	txByte : string = " byte";
+	txSlow : string = (", LOAD-dal ");
+	txLoading : string = ("Bet", $94, "lt", $91, "s...");
+	txTape : string = (" LOAD-dal, kb. ");
+	txSecs : string = (" mp");
+	txFailed : string =("Hiba a let", $94, "lt", $91, "sben");
+	txNotProg : string = ("Nem programf", $90, "jl");
+	txRom : string = ("Ismeretlen ROM");
+	txIp : string = ("IP c", $92, "m");
+	txSignal : string = ("Jeler", $95, "ss", $91, "g");
+	txClock : string = ($83, "ra");
+
+	const MAXPROG : byte = 48;     // ennyi sor fér a listBuf-ba
+	const LINE : byte = 19;        // egy sor hossza a listában
+	const VISIBLE : byte = 13;     // ennyi program látszik egyszerre (4-16. sor)
+	const ARROWCOL : byte = 31;    // a görgetés nyilai
+	const LEFT : byte = 1;         // a szövegek bal széle
+	const RIGHT : byte = 31;       // a jobb széle (az utolsó oszlop utáni)
+	const LISTROW : byte = 4;      // az első program sora
+	const ABOUTROW : byte = 18;    // a kiválasztott program leírása, üzenetek
+	const BARROW : byte = 19;      // a folyamatjelző
+	const KEYROW : byte = 20;      // a billentyűk sora
+	const STATUSROW : byte = 22;   // az állapotsor (22 és 23)
+	const INFOCOL : byte = 13;     // az adatlap értékeinek oszlopa
+	const CLOCKROW : byte = 16;    // az adatlapon az óra sora
+	const TOO_BIG : byte = $FC;    // download(): a fájl nagyobb, mint a listában
 
 	// Színek: a paletta indexei
 	const C_BLUE : byte = 0;
 	const C_WHITE : byte = 1;
 	const C_YELLOW : byte = 2;
-	const C_GREY : byte = 3;
+	const C_CYAN : byte = 3;
 
-	// A lista: a /programs válasza, a mezők helyén 0-val lezárva
-	listBuf : array[1024] of byte;
+	// Saját karakterek A0h-tól: a TVCnet felirat két sora, a szellőzőrés felső
+	// sorának két fele, a jelerősség négy oszlopa, fel és le nyíl, a
+	// szellőzőrés alsó sorának két fele. Karakterenként 10 sor.
+	const G_SLOT : byte = $B8;
+	const G_SLOTBOT : byte = $C0;
+	const G_BARS : byte = $BA;
+	logoTop : array[12] of byte = ($A0, $A1, $A4, $A5, $A8, $A9, $AC, $AD, $B0, $B1, $B4, $B5);
+	logoBot : array[12] of byte = ($A2, $A3, $A6, $A7, $AA, $AB, $AE, $AF, $B2, $B3, $B6, $B7);
+	glyphs : array[340] of byte = (
+		$1F, $3F, $33, $33, $03, $03, $03, $03, $03, $03,
+		$F8, $FC, $CC, $CC, $C0, $C0, $C0, $C0, $C0, $C0,
+		$03, $03, $03, $01, $00, $00, $00, $00, $00, $00,
+		$C0, $C0, $C0, $80, $00, $00, $00, $00, $00, $00,
+		$18, $3C, $3C, $3C, $3C, $3C, $3C, $1E, $1E, $07,
+		$06, $0F, $0F, $0F, $0F, $0F, $0F, $1E, $1E, $38,
+		$07, $01, $01, $00, $00, $00, $00, $00, $00, $00,
+		$F8, $E0, $E0, $C0, $00, $00, $00, $00, $00, $00,
+		$07, $1F, $1E, $3C, $3C, $3C, $3C, $3C, $3C, $3C,
+		$F8, $FE, $1F, $07, $00, $00, $00, $00, $00, $00,
+		$3C, $1E, $1F, $07, $00, $00, $00, $00, $00, $00,
+		$07, $1F, $FE, $F8, $00, $00, $00, $00, $00, $00,
+		$00, $00, $00, $00, $1F, $3F, $3E, $3C, $3C, $3C,
+		$00, $00, $00, $00, $E0, $F8, $78, $3C, $3C, $3C,
+		$3C, $3C, $3C, $18, $00, $00, $00, $00, $00, $00,
+		$3C, $3C, $3C, $18, $00, $00, $00, $00, $00, $00,
+		$00, $00, $00, $00, $07, $1F, $1C, $3C, $3F, $3F,
+		$00, $00, $00, $00, $E0, $F8, $38, $3C, $FC, $F8,
+		$3C, $1C, $1F, $07, $00, $00, $00, $00, $00, $00,
+		$00, $00, $F0, $F0, $00, $00, $00, $00, $00, $00,
+		$01, $03, $03, $07, $0F, $0F, $07, $03, $03, $03,
+		$80, $C0, $C0, $E0, $F0, $F0, $E0, $C0, $C0, $C0,
+		$03, $01, $01, $00, $00, $00, $00, $00, $00, $00,
+		$C0, $E0, $F0, $70, $00, $00, $00, $00, $00, $00,
+		$FE, $7F, $3F, $1F, $0F, $07, $03, $01, $00, $00,
+		$00, $00, $80, $C0, $E0, $F0, $F8, $FC, $FE, $7F,
+		$00, $00, $00, $00, $00, $00, $00, $7E, $7E, $00,
+		$00, $00, $00, $00, $00, $7E, $7E, $7E, $7E, $00,
+		$00, $00, $00, $7E, $7E, $7E, $7E, $7E, $7E, $00,
+		$00, $7E, $7E, $7E, $7E, $7E, $7E, $7E, $7E, $00,
+		$10, $38, $7C, $FE, $38, $38, $38, $38, $00, $00,
+		$38, $38, $38, $38, $FE, $7C, $38, $10, $00, $00,
+		$3F, $1F, $0F, $07, $00, $00, $00, $00, $00, $00,
+		$80, $C0, $E0, $F0, $00, $00, $00, $00, $00, $00);
+	// A ROM '!' karaktere (findFont): hossz, a szóköz utolsó sora, a '!' 9 sora
+	patFont : array[11] of byte = (10, 0, $18, $18, $18, $18, $18, 0, $18, 0, 0);
+	fontAddr : integer = 0;
+	fontStep : byte = 0;
+
+	// A lista: a /programs válasza, a mezők helyén 0-val lezárva. A memória
+	// tetején van, hogy ne foglalja a helyet: egy nagy program letöltése
+	// ráírhat, ezért hiba után a menü újra lekéri.
+	listBuf : array[1024] of byte at $7BC0;
+	nameBuf : array[32] of byte;   // a kiválasztott program neve a letöltés alatt
 	listLen : integer = 0;
-	count : byte = 0;
-	fileOff : array[12] of integer;
-	titleOff : array[12] of integer;
-	aboutOff : array[12] of integer;
-	sizes : array[12] of integer;
+	count : byte = 0;              // a programok száma
+	top : byte = 0;                // az első látható program
+	progOff : integer = 0;         // az első program sora a listBuf-ban
+	itemBuf : array[32] of byte at $0240;   // egy kiírandó sor
 	versionOff : integer = 0;
 	ssidOff : integer = 0;
+	rssiOff : integer = 0;
+	timeOff : integer = 0;
+
+	// Az óra: az idő szövege a listBuf-ban van, a tick() ott lépteti
+	timeOk : byte = 0;
+	frames : byte = 0;
+	secs : byte = 0;
+	needRefresh : byte = 0;
+	infoOn : byte = 0;             // 1: az adatlap látszik
 
 	sel : byte = 0;
-	curRow : byte = 0;
-	curCol : byte = 0;
+	vCol : byte = 0;
+	vRow : byte = 0;
+	vCh : byte = 0;
+	tStr : pointer;                // a putText() paraméterei
+	tUpto : byte = 0;
 	sysPtr : pointer;
 	p : pointer;
+	txt : pointer;
+	tp : pointer;
 	oldBorder : byte = 0;
 	oldInk : byte = 0;
 	oldPaper : byte = 0;
@@ -94,9 +209,11 @@ var
 	quit : byte = 0;
 
 	// Betöltés
-	urlBuf : array[64] of byte;
+	// A két puffer a ROM szöveges képernyőmásolata helyén van (0100h-073Fh): a
+	// menü közvetlenül rajzol, a ROM CLS-e után már nem kell a tartalmuk.
+	urlBuf : array[64] of byte at $0200;
 	bufStart : integer = 0;        // a program vége (EndBlock19ef): ide jön a CAS fájl
-	room : integer = 0;            // ennyi fér a 7F00h-ig
+	room : integer = 0;            // ennyi fér a 8000h-ig
 	got : integer = 0;
 	progLen : integer = 0;
 	trAddr : integer = 0;
@@ -121,6 +238,14 @@ var
 		$B7,                   // or a
 		$CA, 0, 0,             // jp z,parancs    nem: parancsbekérés
 		$C3, 0, 0);            // jp run          igen: RUN
+	// A "10 LOAD" BASIC program: 16 byte programfejléc, aztán a sor (hossz,
+	// sorszám, a LOAD kódja, sorvég) és a program vége. A LOAD kódja (E8h)
+	// minden ismert ROM-ban ugyanaz.
+	loadProg : array[22] of byte = (0, 1, 6, 0, $FF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		5, 10, 0, $E8, $FF, 0);
+	viaTape : byte = 0;            // 1: a programot a ROM LOAD-ja tölti be
+	loadSecs : integer = 0;        // ennyi ideig tart
+
 	const TR_SP : byte = 1;
 	const TR_EMPTY : byte = 4;
 	const TR_SRC : byte = 9;
@@ -283,13 +408,334 @@ begin
 	sysPtr := $0B4D;
 	sysPtr[0] := Ink;
 	sysPtr[1] := Paper;
+	// A színek 4 képpontos byte-ként (a szín 0. bitje a felső, az 1. bitje az
+	// alsó négy bit), és az mn_draw utasításaiba írva.
+	asm("
+	ld hl,$0B4E             ;keep
+	ld e,(hl)               ;keep
+	call mn_four
+	ld [mn_d_p0+1],a        ;keep
+	ld [mn_d_p1+1],a        ;keep
+	ld [mn_d_p2+1],a        ;keep
+	ld [mn_d_p3+1],a        ;keep
+	ld c,a                  ;keep
+	dec hl
+	ld e,(hl)               ;keep
+	call mn_four
+	xor c
+	ld [mn_d_x1+1],a        ;keep
+	ld [mn_d_x2+1],a        ;keep
+	jr mn_colors_end
+mn_four:
+	xor a
+	bit 0,e
+	jr z,mn_four_hi
+	ld a,$F0                ;keep
+mn_four_hi:
+	bit 1,e
+	ret z
+	or $0F
+	ret
+mn_colors_end:
+	");
 end;
 
 
 /**
-A menü palettája és a kék keret.
+A kiírás helye: oszlop (0-31) és sor (0-23).
+**/
+procedure videoPos(vCol : global byte; vRow : global byte);
+begin
+	asm("
+	; a paraméterek maguk a változók
+	");
+end;
+
+
+/**
+Egy karakter kiírása a vCol, vRow helyre; utána a vCol eggyel több.<br/>
+Az mn_draw közvetlenül a képernyőmemóriába ír: egy karakter 10 sor, soronként
+2 byte (egy byte 4 képpont). A ROM kiírója képpontonként dolgozik, egy
+karakter ott 7 ms, a teljes menü 3 másodperc volna. A karakterek képe:
+20h-7Fh a ROM-ban (lásd findFont), 80h-9Fh a TVC
+ékezetes betűi a 0740h-tól, A0h-tól a menü saját karakterei (glyphs). Ha a
+findFont nem találta meg a ROM betűit, a ROM ír.
+**/
+procedure videoChar(vCh : global byte);
+begin
+	asm("
+	ld a,[vCh]              ;keep
+	call mn_draw
+	jp mn_draw_end
+; A = a karakter. Mindent elront, kivéve IX, IY.
+mn_draw:
+	sub $20
+	ld [vCh],a              ;keep; 0: szóköz
+	ld c,a                  ;keep
+	ld b,0                  ;keep
+	ld l,c                  ;keep
+	ld h,b                  ;keep
+	cp $60
+	jr nc,mn_d_ram
+	ld de,[fontAddr]        ;keep
+	ld a,d                  ;keep
+	or a
+	jp z,mn_d_rom
+	add hl,hl
+	add hl,hl
+	add hl,hl
+	add hl,bc
+	ld a,[fontStep]         ;keep
+	cp 10
+	jr nz,mn_d_nine
+	add hl,bc
+mn_d_nine:
+	ld b,a                  ;keep
+	jr mn_d_src
+mn_d_ram:
+	add hl,hl
+	add hl,hl
+	add hl,bc
+	add hl,hl
+	ld de,$0740-960         ;keep; a 80h-s karakter az indexben 60h
+	cp $80
+	jr c,mn_d_ten
+	ld de,glyphs-1280       ;keep; az A0h-s az indexben 80h
+mn_d_ten:
+	ld b,10                 ;keep
+mn_d_src:
+	add hl,de
+	push hl
+	; a képernyőn: 8000h + sor * 640 + oszlop * 2
+	ld a,[vRow]             ;keep
+	ld h,a                  ;keep
+	ld l,0                  ;keep
+	srl h
+	rr l
+	ld d,h                  ;keep
+	ld e,l                  ;keep
+	add hl,hl
+	add hl,hl
+	add hl,de
+	ld a,[vCol]             ;keep
+	ld c,a                  ;keep
+	inc a
+	ld [vCol],a             ;keep
+	ld a,c                  ;keep
+	add a,a
+	or l
+	ld l,a                  ;keep
+	set 7,h
+	pop de
+	; a 2. lapra a videó memória; előbb a 0003h-s másolat, mert a megszakítás
+	; abból állítja vissza a lapokat
+	ld a,($0003)            ;keep
+	push af
+	and $DF
+	ld ($0003),a            ;keep
+	out ($02),a
+	ld a,[vCh]              ;keep
+	or a
+	jr z,mn_d_space
+	; a 9 soros betűk fölé egy üres sor
+	bit 1,b
+	jr nz,mn_d_row
+mn_d_p0:
+	ld a,0                  ;keep
+	ld (hl),a               ;keep
+	inc l
+	ld (hl),a               ;keep
+	ld a,l                  ;keep
+	add a,63
+	ld l,a                  ;keep
+	jr nc,mn_d_row
+	inc h
+mn_d_row:
+	ld a,(de)               ;keep
+	and $F0
+	ld c,a                  ;keep
+	rrca
+	rrca
+	rrca
+	rrca
+	or c
+mn_d_x1:
+	and 0
+mn_d_p1:
+	xor 0
+	ld (hl),a               ;keep
+	inc l
+	ld a,(de)               ;keep
+	and $0F
+	ld c,a                  ;keep
+	rlca
+	rlca
+	rlca
+	rlca
+	or c
+mn_d_x2:
+	and 0
+mn_d_p2:
+	xor 0
+	ld (hl),a               ;keep
+	inc de
+	ld a,l                  ;keep
+	add a,63
+	ld l,a                  ;keep
+	jr nc,mn_d_next
+	inc h
+mn_d_next:
+	djnz mn_d_row
+mn_d_done:
+	pop af
+	ld ($0003),a            ;keep
+	out ($02),a
+	ret
+; A szóköz csak papír; a karakterek több mint fele az.
+mn_d_space:
+	ld b,10                 ;keep
+	ld de,63                ;keep
+mn_d_p3:
+	ld a,0                  ;keep
+mn_d_fill:
+	ld (hl),a               ;keep
+	inc l
+	ld (hl),a               ;keep
+	add hl,de
+	djnz mn_d_fill
+	jr mn_d_done
+mn_d_rom:
+	ld hl,[vCol]            ;keep; L = vCol
+	ld a,[vRow]             ;keep
+	ld b,l                  ;keep
+	ld l,a                  ;keep
+	ld a,c                  ;keep
+	push af
+	inc b
+	ld a,b                  ;keep
+	ld [vCol],a             ;keep
+	ld c,l                  ;keep
+	inc c
+	rst $30
+	db $03
+	pop af
+	add a,$20
+	ld c,a                  ;keep
+	rst $30
+	db $01
+	ret
+mn_draw_end:
+	");
+end;
+
+
+/**
+Egy 0-val lezárt szöveg a vRow. sor vCol. oszlopától, utána szóközök az Upto.
+oszlopig. A hosszabb szöveget levágja.
+**/
+procedure putText(tStr : global pointer; vCol : global byte; vRow : global byte; tUpto : global byte);
+begin
+	asm("
+	ld hl,[tStr]            ;keep
+mn_pt_next:
+	ld a,[tUpto]            ;keep
+	ld b,a                  ;keep
+	ld a,[vCol]             ;keep
+	cp b
+	jr nc,mn_pt_end
+	ld a,(hl)               ;keep
+	or a
+	jr z,mn_pt_pad
+	inc hl
+	jr mn_pt_out
+mn_pt_pad:
+	ld a,$20                ;keep
+mn_pt_out:
+	push hl
+	call mn_draw
+	pop hl
+	jr mn_pt_next
+mn_pt_end:
+	");
+end;
+
+
+/**
+A ROM betűinek helye: a '!' képét keresi (függőleges vonal, alatta pont). A
+2.x ROM-ok 9 byte-ot tárolnak egy betűről (a felső, üres sort nem), az 1.2
+tízet; ezt a '!' utáni byte mutatja meg. fontAddr: a szóköz képe, 0: nincs
+meg.
+**/
+procedure findFont();
+begin
+	asm("
+	ld hl,$C000             ;keep
+mn_ff_next:
+	ld de,patFont           ;keep
+	call mn_match
+	jr z,mn_ff_found
+	inc hl
+	ld a,h                  ;keep
+	cp $FF
+	jr c,mn_ff_next
+	jr mn_ff_end
+mn_ff_found:
+	inc hl
+	push hl
+	ld de,9                 ;keep
+	add hl,de
+	ld a,(hl)               ;keep
+	pop hl
+	or a
+	ld a,e                  ;keep
+	jr nz,mn_ff_step
+	inc a
+	dec hl
+mn_ff_step:
+	ld [fontStep],a         ;keep
+	ld e,a                  ;keep
+	or a
+	sbc hl,de
+	ld [fontAddr],hl        ;keep
+mn_ff_end:
+	");
+end;
+
+
+/**
+Egy szám (0-255) kiírása tízes számrendszerben, vezető nullák nélkül.
+**/
+procedure putByte(N : byte);
+var
+	h, t : byte;
+begin
+	h := 0;
+	while (N >= 100) do
+	begin
+		N := N - 100;
+		inc(h);
+	end;
+	t := 0;
+	while (N >= 10) do
+	begin
+		N := N - 10;
+		inc(t);
+	end;
+	if (h <> 0) then
+		videoChar($30 + h);
+	if ((h <> 0) or (t <> 0)) then
+		videoChar($30 + t);
+	videoChar($30 + N);
+end;
+
+
+/**
+A menü palettája, a kék keret, üres képernyő és a fejléc: a nagy TVCnet
+felirat, mellette a TVC házának ferde szellőzőrései.
 **/
 procedure menuScreen();
+var
+	i : byte;
 begin
 	asm("
 	ld a,$41                ;keep; kék
@@ -298,7 +744,7 @@ begin
 	out ($61),a
 	ld a,$54                ;keep; sárga
 	out ($62),a
-	ld a,$15                ;keep; szürke
+	ld a,$51                ;keep; világoskék
 	out ($63),a
 	");
 	// A keret színe a páratlan biteken van (a NanoSD a 0. bitet használja).
@@ -306,13 +752,35 @@ begin
 	sysPtr[0] := (oldBorder & 1) | $82;
 	colors(C_WHITE, C_BLUE);
 	Console::Cls();
-	curRow := 0;
+	colors(C_YELLOW, C_BLUE);
+	videoPos(1, 1);
+	for i := 0 to 12 do
+		videoChar(logoTop[i]);
+	videoPos(1, 2);
+	for i := 0 to 12 do
+		videoChar(logoBot[i]);
+	// Egy rés olyan magas, mint a felirat (14 képpont), és két karakter
+	// széles; az alsó sor egy karakterrel jobbra folytatja a felsőt.
+	colors(C_WHITE, C_BLUE);
+	videoPos(14, 1);
+	for i := 0 to 8 do
+	begin
+		videoChar(G_SLOT);
+		videoChar(G_SLOT + 1);
+	end;
+	videoPos(15, 2);
+	for i := 0 to 8 do
+	begin
+		videoChar(G_SLOTBOT);
+		videoChar(G_SLOTBOT + 1);
+	end;
 end;
 
 
 /**
 A ROM alap palettája (színes vagy fekete-fehér, az 59h port 6. bitje
-szerint, mint a ROM GRAPHICS rutinja), az eredeti keret, tinta és papír.
+szerint, mint a ROM GRAPHICS rutinja), az eredeti keret, tinta és papír, a
+saját karakterek nélkül.
 **/
 procedure restoreScreen();
 begin
@@ -348,186 +816,219 @@ end;
 
 
 /**
-A kurzor a Row. sor elejére (0-tól számolva), az ED CPOS (23h)
-függvénnyel: B = oszlop, C = sor, mindkettő 1-től.
+Üzenet a leírás sorába, a megadott színnel.
 **/
-procedure moveTo(curRow : global byte);
+procedure message(Msg : pointer; Ink : byte);
 begin
-	asm("
-	ld a,[curRow]           ;keep
-	inc a
-	ld c,a                  ;keep
-	ld b,1                  ;keep
-	rst $30
-	db $23
-	");
-end;
-
-
-/**
-A kurzor a Row. sor Col. oszlopába (mindkettő 0-tól), ED CPOS-szal.
-**/
-procedure moveCol(curCol : global byte; curRow : global byte);
-begin
-	asm("
-	ld a,[curRow]           ;keep
-	inc a
-	ld c,a                  ;keep
-	ld a,[curCol]           ;keep
-	inc a
-	ld b,a                  ;keep
-	rst $30
-	db $23
-	");
-end;
-
-
-/**
-Egy szöveg kiírása a Col. oszloptól, utána szóközök az Upto. oszlopig.
-**/
-procedure printPad(Str : pointer; Col, Upto : byte);
-var
-	i : byte;
-begin
-	i := 0;
-	while ((Str[i] <> 0) and (Col < Upto)) do
-	begin
-		Console::PutChar(Str[i]);
-		inc(i);
-		inc(Col);
-	end;
-	while (Col < Upto) do
-	begin
-		Console::PutChar($20);
-		inc(Col);
-	end;
-end;
-
-
-/**
-Egy teljes sor a Row. sorba, a megadott színekkel.
-**/
-procedure putLine(Row : byte; Str : pointer; Ink, Paper : byte);
-begin
-	moveTo(Row);
-	colors(Ink, Paper);
-	printPad(Str, 0, WIDTH);
+	colors(Ink, C_BLUE);
+	putText(Msg, LEFT, ABOUTROW, RIGHT);
 	colors(C_WHITE, C_BLUE);
-end;
-
-
-/**
-A folyamatjelző sorának törlése, a 32. oszloppal együtt.
-**/
-procedure clearBar();
-begin
-	putLine(ABOUTROW + 1, " ", C_WHITE, C_BLUE);
-	moveCol(31, ABOUTROW + 1);
-	Console::PutChar($20);
-end;
-
-
-/**
-A lista I. sora: " 1  PCnet", a kiválasztott fordított színekkel.
-**/
-procedure drawItem(I : byte);
-begin
-	moveTo(LISTROW + I);
-	if (I = sel) then
-		colors(C_BLUE, C_WHITE)
-	else
-		colors(C_WHITE, C_BLUE);
-	Console::PutChar($20);
-	Console::PutChar($20);
-	Console::PutChar($31 + I);
-	Console::PutChar($20);
-	Console::PutChar($20);
-	p := #listBuf;
-	printPad(p + titleOff[I], 5, WIDTH);
-	colors(C_WHITE, C_BLUE);
-end;
-
-
-/**
-A kiválasztott program leírása.
-**/
-procedure drawAbout();
-begin
-	p := #listBuf;
-	moveTo(ABOUTROW);
-	colors(C_GREY, C_BLUE);
-	Console::PutChar($20);
-	printPad(p + aboutOff[sel], 1, WIDTH);
-	colors(C_WHITE, C_BLUE);
-end;
-
-
-/**
-Az egész menü.
-**/
-procedure drawMenu();
-var
-	i : byte;
-begin
-	menuScreen();
-	moveTo(0);
-	colors(C_YELLOW, C_BLUE);
-	Console::Print(" TVCnet");
-	// A firmware verziója a sor jobb szélére.
-	p := #listBuf;
-	p := p + versionOff;
-	k := 7;
-	while (k + TVCnet::StrLen(p) < WIDTH) do
-	begin
-		Console::PutChar($20);
-		inc(k);
-	end;
-	colors(C_GREY, C_BLUE);
-	printPad(p, k, WIDTH);
-	colors(C_WHITE, C_BLUE);
-	p := #listBuf;
-	if (TVCnet::WifiOn = 1) then
-	begin
-		moveTo(2);
-		Console::Print(" WiFi: ");
-		printPad(p + ssidOff, 7, WIDTH);
-		moveTo(3);
-		Console::Print(" IP:   ");
-		for i := 0 to 4 do
-		begin
-			if (i > 0) then
-				Console::PutChar($2E);
-			Console::PrintNum(TVCnet::Ip[i]);
-		end;
-	end
-	else
-	begin
-		putLine(2, " WiFi: nincs", C_WHITE, C_BLUE);
-		putLine(3, " Beallitas telefonrol: a TVCnet", C_GREY, C_BLUE);
-		putLine(4, " WiFi-re csatlakozva 10.0.0.1", C_GREY, C_BLUE);
-	end;
-	for i := 0 to count do
-		drawItem(i);
-	drawAbout();
-	putLine(KEYROW, " ENTER: inditas   ESC: BASIC", C_GREY, C_BLUE);
-end;
-
-
-/**
-Egy hibaüzenet a leírás helyén; egy billentyűre vár.
-**/
-procedure showError(Msg : pointer);
-begin
-	putLine(ABOUTROW, Msg, C_YELLOW, C_BLUE);
-	putLine(ABOUTROW + 1, " (egy billentyu)", C_GREY, C_BLUE);
-	Console::GetKey();
-	putLine(ABOUTROW + 1, " ", C_WHITE, C_BLUE);
-	drawAbout();
 end;
 
 
 // ---------------------------------------------------------------------
-// A lista
+// Állapotsor és óra
+// ---------------------------------------------------------------------
+
+/**
+Az óra kiírása: az állapotsorba hónap-nap óra:perc, az adatlapra a teljes
+dátummal.
+**/
+procedure drawTime();
+begin
+	if (timeOk = 0) then
+		return();
+	tp := #listBuf;
+	tp := tp + timeOff;
+	if (TVCnet::WifiOn = 1) then
+	begin
+		colors(C_BLUE, C_WHITE);
+		putText(tp + 5, 20, STATUSROW + 1, 31);
+	end;
+	colors(C_WHITE, C_BLUE);
+	if (infoOn = 1) then
+		putText(tp, INFOCOL, CLOCKROW, INFOCOL + 16);
+end;
+
+
+/**
+Egy képkocka (1/50 s) eltelt: a másodpercek és az idő szövegének léptetése
+("2026-12-16 18:49:05": az óra a 11-12., a perc a 14-15. helyen).
+Éjfélkor needRefresh = 1, mert a dátumot a TVCnet tudja.
+**/
+procedure tick();
+var
+	c, d : byte;
+begin
+	if (timeOk = 0) then
+		return();
+	inc(frames);
+	if (frames < 50) then
+		return();
+	frames := 0;
+	inc(secs);
+	if (secs < 60) then
+		return();
+	secs := 0;
+	// Egy képkocka 314 sor, 20,096 ms: egy perc 2986 képkocka, nem 3000.
+	frames := 14;
+	tp := #listBuf;
+	tp := tp + timeOff;
+	c := tp[15];
+	inc(c);
+	if (c = $3A) then
+	begin
+		c := $30;
+		d := tp[14];
+		inc(d);
+		if (d = $36) then
+		begin
+			d := $30;
+			needRefresh := 2;      // új óra, lent
+		end;
+		tp[14] := d;
+	end;
+	tp[15] := c;
+	if (needRefresh = 2) then
+	begin
+		needRefresh := 0;
+		c := tp[12];
+		inc(c);
+		d := tp[11];
+		if (c = $3A) then
+		begin
+			c := $30;
+			inc(d);
+		end;
+		tp[12] := c;
+		tp[11] := d;
+		if ((d = $32) and (c = $34)) then
+			needRefresh := 1;
+	end;
+	if (needRefresh = 0) then
+		drawTime();
+end;
+
+
+/**
+Egy leütés kódja; amíg vár, az óra jár. Éjfélkor 'R'-t ad, mintha a
+felhasználó frissítést kért volna.
+**/
+function waitKey() : byte;
+var
+	ready, key : byte;
+begin
+	ready := 0;
+	while (ready = 0) do
+	begin
+		ready := Console::KeyReady();
+		if (ready = 0) then
+		begin
+			asm("
+			halt
+			");
+			tick();
+			if (needRefresh = 1) then
+				ready := 2;
+		end;
+	end;
+	if (ready = 2) then
+	begin
+		needRefresh := 0;
+		key := $52;
+	end
+	else
+		key := Console::GetKey();
+	waitKey := key;
+end;
+
+
+/**
+A TVCnet IP címe a Row. sor Col. oszlopától.
+**/
+procedure drawIp(Col, Row : byte);
+var
+	i : byte;
+begin
+	videoPos(Col, Row);
+	for i := 0 to 4 do
+	begin
+		if (i > 0) then
+			videoChar($2E);
+		putByte(TVCnet::Ip[i]);
+	end;
+end;
+
+
+/**
+A jelerősség négy oszlopa az állapotsor jobb szélén: -55 dBm-ig mind a négy,
+-65-ig három, -75-ig kettő, az alatt egy; a többi halványabb.
+**/
+procedure drawBars();
+var
+	i, n, level : byte;
+begin
+	tp := #listBuf;
+	tp := tp + rssiOff;
+	if (tp[0] <> $2D) then
+		return();
+	// "-58": az abszolút értéke
+	i := 1;
+	level := 0;
+	while (tp[i] <> 0) do
+	begin
+		n := tp[i] - $30;
+		level := level * 10 + n;
+		inc(i);
+	end;
+	n := 1;
+	if (level < 76) then
+		n := 2;
+	if (level < 66) then
+		n := 3;
+	if (level < 56) then
+		n := 4;
+	videoPos(27, STATUSROW);
+	for i := 0 to 4 do
+	begin
+		if (i < n) then
+			colors(C_BLUE, C_WHITE)
+		else
+			colors(C_CYAN, C_WHITE);
+		videoChar(G_BARS + i);
+	end;
+end;
+
+
+/**
+Az állapotsor: fehér sáv a képernyő alján. WiFi neve, jelerősség, IP cím és
+óra; WiFi nélkül az, hogy hol lehet beállítani.
+**/
+procedure drawStatus();
+begin
+	colors(C_BLUE, C_WHITE);
+	putText(" ", 0, STATUSROW, 32);
+	putText(" ", 0, STATUSROW + 1, 32);
+	if (TVCnet::WifiOn = 1) then
+	begin
+		putText("WiFi:", LEFT, STATUSROW, 7);
+		p := #listBuf;
+		putText(p + ssidOff, 7, STATUSROW, 26);
+		drawIp(LEFT, STATUSROW + 1);
+		drawBars();
+	end
+	else
+	begin
+		putText(#txNoWifi, LEFT, STATUSROW, RIGHT);
+		putText(#txPhone, LEFT, STATUSROW + 1, RIGHT);
+	end;
+	drawTime();
+	colors(C_WHITE, C_BLUE);
+end;
+
+
+// ---------------------------------------------------------------------
+// A menü és az adatlap
 // ---------------------------------------------------------------------
 
 /**
@@ -550,21 +1051,375 @@ end;
 
 
 /**
-A /programs válaszának szétszedése: a mezőhatárok (';' és sorvég) helyére
-0 kerül, a mezők eleje a ...Off tömbökbe.
+Az I. program sorának helye a listBuf-ban.
+**/
+function lineOff(I : byte) : integer;
+var
+	w : integer;
+begin
+	w := I;
+	w := w * LINE;
+	lineOff := progOff + w;
+end;
+
+
+/**
+A lista I. programjának sora: név és méret, a kiválasztott világoskék
+sávban. A lista vége után üres sor.
+**/
+procedure drawItem(I : byte);
+var
+	row, n, c : byte;
+	size : integer;
+begin
+	row := I - top;
+	row := row + LISTROW;
+	for n := 0 to 30 do
+		itemBuf[n] := $20;
+	itemBuf[30] := 0;
+	if (I < count) then
+	begin
+		p := #listBuf;
+		p := p + lineOff(I);
+		n := 0;
+		c := p[0];
+		while (c <> $2E) do
+		begin
+			itemBuf[n + 1] := c;
+			inc(n);
+			c := p[n];
+		end;
+		// a méret KB-ban, felfelé kerekítve (1-48)
+		size := parseNum(lineOff(I) + 13);
+		size := size + 1023;
+		c := hi(size) >> 2;
+		n := 0;
+		while (c >= 10) do
+		begin
+			c := c - 10;
+			inc(n);
+		end;
+		if (n <> 0) then
+			itemBuf[24] := $30 + n;
+		itemBuf[25] := $30 + c;
+		itemBuf[27] := $4B;
+		itemBuf[28] := $42;
+	end;
+	if ((I = sel) and (I < count)) then
+		colors(C_BLUE, C_CYAN)
+	else
+		colors(C_WHITE, C_BLUE);
+	putText(#itemBuf, LEFT, row, RIGHT);
+	colors(C_WHITE, C_BLUE);
+end;
+
+
+/**
+Nyilak a lista jobb szélén, ha fölötte vagy alatta van még program. A
+mellettük lévő sorokat is törli: görgetéskor odacsúszik a régi nyíl.
+**/
+procedure drawArrows();
+var
+	n : byte;
+begin
+	colors(C_CYAN, C_BLUE);
+	videoPos(ARROWCOL, LISTROW);
+	if (top > 0) then
+		videoChar($BE)
+	else
+		videoChar($20);
+	videoPos(ARROWCOL, LISTROW + 1);
+	videoChar($20);
+	videoPos(ARROWCOL, LISTROW + 11);
+	videoChar($20);
+	videoPos(ARROWCOL, LISTROW + 12);
+	n := top + VISIBLE;
+	if (n < count) then
+		videoChar($BF)
+	else
+		videoChar($20);
+	colors(C_WHITE, C_BLUE);
+end;
+
+
+/**
+A kiválasztott program mérete, és ha a ROM LOAD-ja tölti be, az ideje.
+**/
+procedure drawAbout();
+var
+	i, on : byte;
+	size : integer;
+begin
+	message(" ", C_YELLOW);
+	if (count = 0) then
+		return();
+	colors(C_YELLOW, C_BLUE);
+	videoPos(LEFT, ABOUTROW);
+	p := #listBuf;
+	p := p + lineOff(sel);
+	p := p + 13;
+	on := 0;
+	for i := 0 to 5 do
+	begin
+		if (p[i] <> $30) then
+			on := 1;
+		if (on = 1) then
+			videoChar(p[i]);
+	end;
+	putText(#txByte, vCol, ABOUTROW, vCol + 5);
+	size := parseNum(lineOff(sel) + 13);
+	if (size > room) then
+	begin
+		putText(#txSlow, vCol, ABOUTROW, vCol + 11);
+		size := size / 362;
+		size := size + 3;
+		putByte(lo(size));
+		putText(#txSecs, vCol, ABOUTROW, vCol + 3);
+	end;
+	colors(C_WHITE, C_BLUE);
+end;
+
+
+/**
+A billentyűk sora (vagy más szöveg ugyanott), a második sor üres.
+**/
+procedure drawKeys(Str : pointer);
+begin
+	colors(C_CYAN, C_BLUE);
+	putText(Str, LEFT, KEYROW, RIGHT);
+	putText(" ", LEFT, KEYROW + 1, RIGHT);
+	colors(C_WHITE, C_BLUE);
+end;
+
+
+/**
+A lista látható része.
+**/
+procedure drawList();
+var
+	i, n : byte;
+begin
+	for i := 0 to 13 do
+	begin
+		n := top + i;
+		drawItem(n);
+	end;
+	drawArrows();
+end;
+
+
+/**
+Az egész menü. Program nélkül azt írja ki, hol lehet feltölteni.
+**/
+procedure drawMenu();
+begin
+	menuScreen();
+	if (count = 0) then
+	begin
+		putText(#txNoList, LEFT, LISTROW + 2, RIGHT);
+		putText(#txUpload, LEFT, LISTROW + 4, RIGHT);
+		if (TVCnet::WifiOn = 1) then
+		begin
+			putText("tvcnet.local", LEFT, LISTROW + 6, RIGHT);
+			drawIp(LEFT, LISTROW + 7);
+		end
+		else
+			putText(#txPhone, LEFT, LISTROW + 6, RIGHT);
+	end
+	else
+		drawList();
+	drawAbout();
+	drawKeys(#txKeys);
+	colors(C_CYAN, C_BLUE);
+	putText(#txKeys2, LEFT, KEYROW + 1, RIGHT);
+	drawStatus();
+end;
+
+
+/**
+A lista 12 sorának csúsztatása a képernyőmemóriában eggyel feljebb (Up = 1)
+vagy lejjebb: a 4-16. sor a 8A00h-tól, egy sor 640 byte.
+**/
+procedure scrollList(Up : byte);
+begin
+	asm("
+	ld a,($0003)            ;keep
+	push af
+	and $DF
+	ld ($0003),a            ;keep
+	out ($02),a
+	");
+	if (Up = 1) then
+	begin
+		asm("
+		ld hl,$8C80             ;keep
+		ld de,$8A00             ;keep
+		ld bc,7680              ;keep
+		ldir
+		");
+	end
+	else
+	begin
+		asm("
+		ld hl,$A7FF             ;keep
+		ld de,$AA7F             ;keep
+		ld bc,7680              ;keep
+		lddr
+		");
+	end;
+	asm("
+	pop af
+	ld ($0003),a            ;keep
+	out ($02),a
+	");
+end;
+
+
+/**
+A kijelölés áthelyezése a NewSel. programra. A lista egy sort görget, ha a
+látható rész szélén túllép; körbefordulásnál újrarajzolódik.
+**/
+procedure select(NewSel : byte);
+var
+	old, last, nxt : byte;
+begin
+	if (NewSel = sel) then
+		return();
+	old := sel;
+	sel := NewSel;
+	last := top + VISIBLE;
+	nxt := sel + 1;
+	if ((sel >= top) and (sel < last)) then
+	begin
+		drawItem(old);
+		drawItem(sel);
+	end
+	else
+	if (sel = last) then
+	begin
+		drawItem(old);
+		inc(top);
+		scrollList(1);
+		drawItem(sel);
+		drawArrows();
+	end
+	else
+	if (nxt = top) then
+	begin
+		drawItem(old);
+		dec(top);
+		scrollList(0);
+		drawItem(sel);
+		drawArrows();
+	end
+	else
+	begin
+		top := 0;
+		if (sel >= VISIBLE) then
+			top := sel - 12;
+		drawList();
+	end;
+	drawAbout();
+end;
+
+
+/**
+Az adatlap egy sorának neve; az érték helyére állítja a kiírást.
+**/
+procedure infoLabel(Str : pointer; Row : byte);
+begin
+	colors(C_CYAN, C_BLUE);
+	putText(Str, LEFT, Row, 12);
+	colors(C_WHITE, C_BLUE);
+	videoPos(INFOCOL, Row);
+end;
+
+
+/**
+Az adatlap: firmware, protokoll, WiFi, IP cím, jelerősség, óra, weboldal.
+Egy billentyűre visszatér.
+**/
+procedure showInfo();
+var
+	col : byte;
+begin
+	menuScreen();
+	colors(C_YELLOW, C_BLUE);
+	putText(#txInfo, LEFT, LISTROW, RIGHT);
+	p := #listBuf;
+	infoLabel("Firmware", 6);
+	putText(p + versionOff, INFOCOL, 6, RIGHT);
+	infoLabel("Protokoll", 8);
+	putByte(TVCnet::Version);
+	infoLabel("WiFi", 10);
+	infoLabel(#txIp, 12);
+	infoLabel(#txSignal, 14);
+	infoLabel(#txClock, CLOCKROW);
+	infoLabel("Weboldal", 18);
+	if (TVCnet::WifiOn = 1) then
+	begin
+		putText(p + ssidOff, INFOCOL, 10, RIGHT);
+		drawIp(INFOCOL, 12);
+		col := TVCnet::StrLen(p + rssiOff);
+		if (col > 0) then
+		begin
+			putText(p + rssiOff, INFOCOL, 14, 18);
+			col := col + INFOCOL;
+			putText(" dBm", col, 14, 22);
+		end;
+		putText("tvcnet.local", INFOCOL, 18, RIGHT);
+	end
+	else
+	begin
+		putText("-", INFOCOL, 10, 14);
+		putText("-", INFOCOL, 12, 14);
+		putText("-", INFOCOL, 14, 14);
+		putText("10.0.0.1", INFOCOL, 18, RIGHT);
+	end;
+	if (timeOk = 0) then
+		putText("-", INFOCOL, CLOCKROW, 14);
+	drawKeys(#txAnyKey);
+	infoOn := 1;
+	drawStatus();
+	st := waitKey();
+	infoOn := 0;
+	drawMenu();
+end;
+
+
+/**
+Egy hibaüzenet a leírás helyén; egy billentyűre vár. Utána a főprogram
+újra lekéri a listát.
+**/
+procedure showError(Msg : pointer);
+begin
+	message(Msg, C_YELLOW);
+	drawKeys(#txAnyKey);
+	st := Console::GetKey();
+end;
+
+
+// ---------------------------------------------------------------------
+// A lista
+// ---------------------------------------------------------------------
+
+/**
+A /programs válasza: az első sor mezőinek (TVCnet;verzió;SSID;dBm;idő) végére
+0 kerül, az elejük a ...Off változókba. A programok sorai egyforma hosszúak,
+azokat a lineOff() találja meg.
 **/
 procedure parseList();
 var
-	i : integer;
+	i, rest : integer;
 	field : byte;
-	c : byte;
 begin
-	count := 0;
 	field := 0;
-	versionOff := 0;
-	ssidOff := 0;
 	i := 0;
-	// Az első sor: TVCnet;verzió;SSID
+	// Egy hiányzó mező üres: a listLen utáni 0-ra mutat.
+	versionOff := listLen;
+	ssidOff := listLen;
+	rssiOff := listLen;
+	timeOff := listLen;
 	while ((i < listLen) and (listBuf[i] <> $0A)) do
 	begin
 		if (listBuf[i] = $3B) then
@@ -575,40 +1430,103 @@ begin
 				versionOff := i + 1;
 			if (field = 2) then
 				ssidOff := i + 1;
+			if (field = 3) then
+				rssiOff := i + 1;
+			if (field = 4) then
+				timeOff := i + 1;
 		end;
 		inc(i);
 	end;
 	listBuf[i] := 0;
 	inc(i);
-	// Programonként egy sor: fájl;méret;név;leírás
-	field := 0;
-	fileOff[0] := i;
-	while ((i < listLen) and (count < MAXPROG)) do
+	progOff := i;
+	count := 0;
+	if (i < listLen) then
 	begin
-		c := listBuf[i];
-		if (c = $3B) then
+		rest := listLen - i;
+		while ((rest >= LINE) and (count < MAXPROG)) do
 		begin
-			listBuf[i] := 0;
-			inc(field);
-			if (field = 1) then
-				sizes[count] := parseNum(i + 1);
-			if (field = 2) then
-				titleOff[count] := i + 1;
-			if (field = 3) then
-				aboutOff[count] := i + 1;
-		end;
-		inc(i);
-		if (c = $0A) then
-		begin
-			listBuf[i - 1] := 0;
-			if (field = 3) then
-				inc(count);
-			field := 0;
-			// A következő sor eleje (a 12. után már nem kell).
-			if (count < MAXPROG) then
-				fileOff[count] := i;
+			rest := rest - LINE;
+			inc(count);
 		end;
 	end;
+end;
+
+
+/**
+A TVCnet állapota és a lista lekérése. 0: rendben, 1: a TVCnet nem válaszol,
+a lista üres is lehet.
+**/
+function connect() : byte;
+var
+	res : byte;
+begin
+	timeOk := 0;
+	// A leggyorsabb sebességgel kezd; ha az nem megy, a leglassabbal.
+	TVCnet::Speed := TVCnet::SPEED_FAST;
+	st := TVCnet::Ping();
+	if (st <> TVCnet::OK) then
+	begin
+		TVCnet::Speed := TVCnet::SPEED_SLOW;
+		st := TVCnet::Ping();
+	end;
+	res := 1;
+	if (st = TVCnet::OK) then
+	begin
+		TVCnet::Status();
+		st := TVCnet::GetToMem(#listUrl, #listBuf, 1023);
+		listLen := TVCnet::GotLen;
+		listBuf[listLen] := 0;
+		parseList();
+		res := 0;
+	end;
+	connect := res;
+end;
+
+
+/**
+A lista lekérése és a menü kirajzolása. Hiba esetén egy billentyűre újra
+próbálja, ESC-re quit = 1.
+**/
+procedure refresh();
+var
+	res : byte;
+begin
+	res := 1;
+	while ((res <> 0) and (quit = 0)) do
+	begin
+		message(#txWait, C_WHITE);
+		res := connect();
+		if (res <> 0) then
+		begin
+			message(#txNoReply, C_YELLOW);
+			drawKeys(#txRetry);
+			k := Console::GetKey();
+			if ((k = $1B) or (Console::Stop = 1)) then
+				quit := 1;
+			drawKeys(" ");
+		end;
+	end;
+	if (quit = 1) then
+		return();
+	if (sel >= count) then
+	begin
+		sel := 0;
+		top := 0;
+	end;
+	// Az óra: a másodperc az idő szövegének végéről.
+	tp := #listBuf;
+	tp := tp + timeOff;
+	frames := 0;
+	if (tp[0] <> 0) then
+	begin
+		st := tp[17] - $30;
+		secs := st * 10;
+		st := tp[18] - $30;
+		secs := secs + st;
+		timeOk := 1;
+	end;
+	drawMenu();
 end;
 
 
@@ -617,16 +1535,21 @@ end;
 // ---------------------------------------------------------------------
 
 /**
-Az URL összerakása: a cas/ cím és a fájl neve.
+Az URL összerakása: a cas/ cím és a fájl neve. A program nevét is elteszi a
+nameBuf-ba, mert a letöltés ráírhat a listára.
 **/
 procedure makeUrl();
 var
 	i, j : byte;
 begin
-	if (testMode = 1) then
-		p := #testCasUrl
+	if (viaTape = 1) then
+	begin
+		p := #tapeUrl;
+	end
 	else
+	begin
 		p := #casUrl;
+	end;
 	i := 0;
 	while (p[i] <> 0) do
 	begin
@@ -634,15 +1557,23 @@ begin
 		inc(i);
 	end;
 	p := #listBuf;
-	p := p + fileOff[sel];
+	p := p + lineOff(sel);
 	j := 0;
-	while (p[j] <> 0) do
+	// a név végét szóköz vagy ';' jelzi
+	while ((p[j] <> $20) and (p[j] <> $3B)) do
 	begin
 		urlBuf[i] := p[j];
 		inc(i);
 		inc(j);
 	end;
 	urlBuf[i] := 0;
+	i := 0;
+	while (p[i] <> $2E) do
+	begin
+		nameBuf[i] := p[i];
+		inc(i);
+	end;
+	nameBuf[i] := 0;
 end;
 
 
@@ -656,20 +1587,17 @@ var
 	shown, want, i : byte;
 	res : byte;
 begin
-	makeUrl();
-	putLine(ABOUTROW, " Betoltes...", C_YELLOW, C_BLUE);
 	// A folyamatjelző kerete a teljes, 32 oszlopos sorban: [ 30 pont ].
 	// A pontok helyére kerülnek a '#' jelek (mint a BOOT betöltőé).
-	moveTo(ABOUTROW + 1);
-	colors(C_WHITE, C_BLUE);
-	Console::PutChar($5B);
-	colors(C_GREY, C_BLUE);
+	videoPos(0, BARROW);
+	videoChar($5B);
+	colors(C_CYAN, C_BLUE);
 	for i := 0 to 30 do
-		Console::PutChar($2E);
+		videoChar($2E);
 	colors(C_WHITE, C_BLUE);
-	Console::PutChar($5D);
+	videoChar($5D);
 	// Egy '#' ennyi byte-onként: 30 jel a teljes méretre (a programlistából).
-	per := sizes[sel] / 30 + 1;
+	per := progLen / 30 + 1;
 	shown := 0;
 	got := 0;
 	res := TVCnet::Get(#urlBuf);
@@ -693,18 +1621,47 @@ begin
 				copyMem();
 				got := got + TVCnet::ReplyLen;
 				want := got / per;
+				if (want > 30) then
+					want := 30;
 				colors(C_YELLOW, C_BLUE);
 				while (shown < want) do
 				begin
 					inc(shown);
-					moveCol(shown, ABOUTROW + 1);
-					Console::PutChar($23);
+					videoPos(shown, BARROW);
+					videoChar($23);
 				end;
 				colors(C_WHITE, C_BLUE);
 			end;
 		end;
 	end;
 	download := res;
+end;
+
+
+/**
+Nagy program: megkéri a TVCnet-et, hogy a következő LOAD-ra ezt játssza le
+magnóként (GET http://127.0.0.1/tape/NÉV.CAS), és a letöltött program helyére
+egy "10 LOAD" BASIC programot tesz. Ezt a startProgram() ugyanúgy indítja,
+mint a többit, a nagy programot pedig már a ROM tölti be, a menü helyére is.
+A TVCnet::LAST-ot adja, ha a TVCnet elfogadta.
+**/
+function queueTape() : byte;
+var
+	res : byte;
+begin
+	// Időtartam: a TVCnet magnójele kb. 362 byte másodpercenként.
+	loadSecs := progLen / 362;
+	loadSecs := loadSecs + 3;
+	p := bufStart;
+	res := TVCnet::GetToMem(#urlBuf, p, 16);
+	p := bufStart;
+	p[0] := $11;
+	cmSrc := #loadProg;
+	cmDst := bufStart + 128;
+	cmLen := 22;
+	copyMem();
+	got := 150;
+	queueTape := res;
 end;
 
 
@@ -716,17 +1673,24 @@ begin
 	findLoad();
 	if (romOk = 0) then
 	begin
-		showError(" Ismeretlen ROM");
+		showError(#txRom);
 		return();
 	end;
-	st := download();
-	clearBar();
+	// Ami nem fér el a menü mellett, azt a ROM LOAD-ja tölti be.
+	viaTape := 0;
+	progLen := parseNum(lineOff(sel) + 13);
+	if (progLen > room) then
+		viaTape := 1;
+	makeUrl();
+	message(#txLoading, C_YELLOW);
+	if (viaTape = 1) then
+		st := queueTape()
+	else
+		st := download();
+	putText(" ", 0, BARROW, 32);
 	if (st <> TVCnet::LAST) then
 	begin
-		if (st = TOO_BIG) then
-			showError(" Nem fer el a memoriaban")
-		else
-			showError(" Hiba a letoltesben");
+		showError(#txFailed);
 		return();
 	end;
 	// CAS fájl: 128 byte fejléc (11h: program), 16 byte programfejléc
@@ -747,7 +1711,7 @@ begin
 		st := 0;
 	if (st = 0) then
 	begin
-		showError(" Nem programfajl");
+		showError(#txNotProg);
 		return();
 	end;
 	// A programfejléc a ROM LOAD helyére (19DFh-19EEh). Az AUTORUN jelző
@@ -783,9 +1747,29 @@ begin
 	restoreScreen();
 	// Amíg a program elindul (egy BASIC program előbb a DATA soraiból
 	// tölti be a gépi kódját), ne üres képernyőt lásson a felhasználó.
-	p := #listBuf;
-	Console::Print(p + titleOff[sel]);
-	Console::PrintLn(" indul...");
+	Console::Print(#nameBuf);
+	if (viaTape = 1) then
+	begin
+		Console::Print(#txTape);
+		// legfeljebb 138
+		k := lo(loadSecs);
+		if (k >= 100) then
+		begin
+			Console::PutChar($31);
+			k := k - 100;
+		end;
+		st := $30;
+		while (k >= 10) do
+		begin
+			k := k - 10;
+			inc(st);
+		end;
+		Console::PutChar(st);
+		Console::PutChar(k + $30);
+		Console::PrintLn(#txSecs);
+	end
+	else
+		Console::PrintLn(" indul...");
 	asm("
 	ld hl,[trAddr]          ;keep
 	jp (hl)
@@ -802,94 +1786,60 @@ begin
 	oldInk := sysPtr[0];
 	oldPaper := sysPtr[1];
 	oldBorder := sysPtr[2];
-	// A letöltés helye: a program végétől a 7F00h-ig (a 8000h felett a
-	// videó memória lehet belapozva).
+	// A letöltés helye: a program végétől a 8000h-ig (a felett a videó
+	// memória lehet belapozva).
 	asm("
 	ld hl,EndBlock19ef      ;keep
 	ld [bufStart],hl        ;keep
 	ex de,hl
-	ld hl,$7F00-32          ;keep; a vége - a rutin helye
+	ld hl,$8000-32          ;keep; a vége - a rutin helye
 	or a
 	sbc hl,de
 	ld [room],hl            ;keep
 	");
 
+	findFont();
 	menuScreen();
-	putLine(2, " TVCnet...", C_WHITE, C_BLUE);
-	// A leggyorsabb sebességgel kezd; ha az nem megy, a leglassabbal.
-	TVCnet::Speed := TVCnet::SPEED_FAST;
-	st := TVCnet::Ping();
-	if (st <> TVCnet::OK) then
-	begin
-		TVCnet::Speed := TVCnet::SPEED_SLOW;
-		st := TVCnet::Ping();
-	end;
-	if (st <> TVCnet::OK) then
-	begin
-		putLine(2, " A TVCnet nem valaszol.", C_YELLOW, C_BLUE);
-		putLine(3, " A jobb oldali magno aljzatban", C_WHITE, C_BLUE);
-		putLine(4, " van? (egy billentyu)", C_WHITE, C_BLUE);
-		Console::GetKey();
-		restoreScreen();
-		return();
-	end;
-	TVCnet::Status();
-	if (testMode = 1) then
-		st := TVCnet::GetToMem(#testListUrl, #listBuf, 1023)
-	else
-		st := TVCnet::GetToMem(#listUrl, #listBuf, 1023);
-	listLen := TVCnet::GotLen;
-	listBuf[listLen] := 0;
-	parseList();
-	if (count = 0) then
-	begin
-		putLine(2, " Nincs program a TVCnet-ben.", C_YELLOW, C_BLUE);
-		putLine(3, " (egy billentyu)", C_WHITE, C_BLUE);
-		Console::GetKey();
-		restoreScreen();
-		return();
-	end;
-
-	sel := 0;
-	drawMenu();
+	refresh();
 	while (quit = 0) do
 	begin
-		k := Console::GetKey();
+		k := waitKey();
 		if ((k = $1B) or (Console::Stop = 1)) then
 			quit := 1
 		else
-		if ((k = $05) and (sel > 0)) then
+		if (k = $05) then
 		begin
-			dec(sel);
-			drawItem(sel + 1);
-			drawItem(sel);
-			drawAbout();
+			// Fel; az első programról az utolsóra
+			k := sel;
+			if (k = 0) then
+				k := count;
+			if (k <> 0) then
+				dec(k);
+			select(k);
 		end
 		else
-		if ((k = $18) and (sel + 1 < count)) then
+		if (k = $18) then
 		begin
-			inc(sel);
-			drawItem(sel - 1);
-			drawItem(sel);
-			drawAbout();
+			// Le; az utolsó programról az elsőre
+			k := sel;
+			inc(k);
+			if (k >= count) then
+				k := 0;
+			select(k);
 		end
 		else
-		if ((k >= $31) and (k < $31 + count)) then
+		if ((k = $49) or (k = $69)) then
+			showInfo()
+		else
+		if ((k = $52) or (k = $72)) then
+			refresh()
+		else
+		if ((k = $0D) and (count <> 0)) then
 		begin
-			k := k - $31;
-			if (k <> sel) then
-			begin
-				st := sel;
-				sel := k;
-				drawItem(st);
-				drawItem(sel);
-				drawAbout();
-			end;
+			// csak hiba esetén tér vissza; a letöltés a listára is ráírhatott
 			startProgram();
-		end
-		else
-		if (k = $0D) then
-			startProgram();
+			refresh();
+		end;
 	end;
 	restoreScreen();
 end.

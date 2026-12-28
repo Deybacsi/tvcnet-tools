@@ -1,0 +1,1003 @@
+program Vvv;
+/*
+  VVV: 8TML böngésző a Videoton TV Computerre
+  ===========================================
+
+  A C64-es VVV TVC-s változata. A 8TML oldalakat és a .8ss stíluslapokat a
+  TVCnet tölti le (HTTP és HTTPS), a feldolgozás, a tördelés és a rajzolás a
+  TVC dolga. 64k-s vagy 64k+-os gép kell hozzá.
+
+  Memória:
+      19EFh-   a program és a változói
+      0100h-   előzmények, a stíluslapok gyorstára (a ROM képernyőmásolata helyén)
+               (a parser, a stílusok, a címek és az előzmények az U3-ban, C000h-tól:
+               a tools/link.py teszi oda, és indításkor ő is másolja át)
+      7D00h-   sorpufferek és a rajzoló táblázata (Parse, Layout, Screen)
+      8000h-   U2: az oldal (Pool); VID: a kép, rajzolás közben belapozva
+
+  Egy oldal betöltése (loadPage):
+      1. az oldal a pool elejére, onnan a tetejére; átirányítás után a végső cím
+         számít
+      2. a gép /site.8ss stíluslapja (gépenként egyszer, utána a gyorstárból)
+      3. a fejlécben megadott stíluslap
+      4. feldolgozás, a 4 szín kiválasztása, kirajzolás
+*/
+@use "../unit/tvcnet"
+@use "../unit/tvcflash"
+@use "../examples/console"
+@use "unit/font6"
+@use "unit/pool"
+@use "unit/focus"
+@use "unit/layout"
+@use "unit/style"
+@use "unit/parse"
+@use "unit/screen"
+@use "unit/palette"
+@use "unit/view"
+@use "unit/ui"
+@use "unit/url"
+@use "unit/history"
+@use "unit/config"
+@use "unit/lists"
+@use "unit/pages"
+
+var
+	const PAGE : integer = $8000;
+	// A legnagyobb letölthető oldal. A 16 KB-ból 2 KB üresen marad, mert a kész
+	// sorok kicsit hosszabbak a szövegnél: teli memóriánál alig férne ki valami.
+	const ROOM : integer = 14336;
+	const SITES : byte = 4;
+	// a fetch() saját eredménye: a tartalom nem lehet 8TML (pl. text/html)
+	const REFUSED : byte = $FC;
+
+	status : byte = 0;             // a letöltés eredménye (TVCnet állapotkód)
+	gotLen : integer = 0;
+	cut : byte = 0;                // 1: az oldal vége nem fért el
+	dest : pointer;
+	wp : pointer;
+	src : pointer;
+	msg : pointer;
+	sysPtr : pointer;
+	oldBorder : byte = 0;
+	key : byte = 0;
+	pageLen : integer = 0;         // a mostani oldal letöltött hossza
+	failed : byte = 0;             // 1: hibaoldal látszik
+
+	// A legutóbbi gépek stíluslapja: cím, színek, jelzők
+	siteKey : array[256] of byte at $0500;
+	siteColor : array[64] of byte at $0600;
+	siteFlag : array[64] of byte at $0640;
+	siteNext : byte = 0;
+	// Ezeket a típusokat a specifikáció szerint (9.2) nem szabad betölteni
+	badTypes : string = "text/html image/ audio/ video/ font/ ";
+	typeName : array[42] of byte;
+	moved : byte = 0;              // 1: az oldal átirányítás után más címről jött
+
+	txPrompt : string = ("C", $92, "m", 58, " ");
+	txLoad : string = ("Let", $94, "lt", $91, "s", 58, " ");
+	txBytes : string = " byte";
+	txConnect : string = ("Kapcsol", $93, "d", $90, "s...");
+	txParse : string = ("Feldolgoz", $90, "s...");
+	txStart : string = ("A TVCnet keres", $91, "se...");
+	txCut : string = ("Az oldal v", $91, "ge nem f", $91, "rt el a mem", $93, "ri", $90, "ban");
+	txForm : string = ("Az ", $98, "rlapokat m", $91, "g nem ismerem");
+	txNotWeb : string = ("Ezt a linket nem tudom megnyitni");
+	txNoBack : string = ("Nincs el", $95, "z", $95, " oldal");
+	txNoForward : string = ("Nincs k", $94, "vetkez", $95, " oldal");
+	// Könyvjelzők és az adatlap
+	txMarked : string = ("K", $94, "nyvjelz", $95, " elmentve");
+	txKnown : string = ("M", $90, "r van ilyen k", $94, "nyvjelz", $95);
+	txNoMark : string = ("Ezt az oldalt nem lehet megjel", $94, "lni");
+	txNoSave : string = ("Nem siker", $97, "lt menteni a TVCnet-be");
+	txFull : string = ("Betelt a k", $94, "nyvjelz", $95, "k helye");
+	txRemoved : string = ("K", $94, "nyvjelz", $95, " t", $94, "r", $94, "lve");
+	txNotMark : string = ("Csak k", $94, "nyvjelz", $95, "t lehet t", $94, "r", $94, "lni");
+	inTitle : string = ("Az oldal adatai");
+	inName : string = ("N", $91, "v", 58, " ");
+	inUrl : string = ("C", $92, "m", 58, " ");
+	inSize : string = ("M", $91, "ret", 58, " ");
+	inRows : string = (" byte, sorok", 58, " ");
+	inLinks : string = ("Linkek", 58, " ");
+	inFree : string = ("Szabad mem", $93, "ria", 58, " ");
+	inNet : string = ("TVCnet", 58, " protokoll ");
+	inStart : string = ("Indul", $90, "skor megny", $92, "l", $93, " oldal", 58);
+	inHome : string = ("a be", $91, "p", $92, "tett kezd", $95, "lap");
+	inSet : string = ("S", 58, " legyen ez az oldal");
+	inReset : string = ("A", 58, " legyen a be", $91, "p", $92, "tett kezd", $95, "lap");
+	inBack : string = ("ESC", 58, " vissza");
+	hdMarks : string = ("K", $94, "nyvjelz", $95, "k");
+	txSpace : string = " ";
+	txOne : string = "1";
+	txEmpty : array[1] of byte = (0);
+	txNoLink : string = ("Nincs t", $94, "bb link");
+
+	// Hibaüzenetek a hibaoldalra
+	erReply : string = ("A TVCnet nem v", $90, "laszol.");
+	erWifi : string = ("A TVCnet nincs WiFi h", $90, "l", $93, "zaton.");
+	erDns : string = ("Nincs ilyen nev", $98, " g", $91, "p.");
+	erConnect : string = ("Nem siker", $97, "lt kapcsol", $93, "dni a g", $91, "phez.");
+	erHttp : string = ("A szerver v", $90, "lasza", 58, " ");
+	erLost : string = ("Megszakadt a kapcsolat.");
+	erAbort : string = ("Megszak", $92, "tva.");
+	erType : string = ("Ez nem 8TML oldal", 58, " ");
+	erOther : string = ("Hib", $90, "s c", $92, "m vagy v", $90, "lasz.");
+	erRetry : string = ("[", $86, "jra pr", $93, "b", $90, "lom](");
+
+
+// ---------------------------------------------------------------------
+// Letöltés
+// ---------------------------------------------------------------------
+
+procedure showProgress();
+begin
+	Ui::Begin_();
+	Ui::Char(32);
+	Ui::Add(#txLoad);
+	Ui::Number(gotLen);
+	Ui::Add(#txBytes);
+	Ui::Show();
+end;
+
+
+/**
+Az utolsó GET tartalmának típusa olyan-e, amit nem jelenítünk meg (1). A
+lista elemei egy-egy szóközig a típus elejére illeszkednek.
+**/
+function badType() : byte;
+var
+	i, j, same, res, c, d : byte;
+begin
+	res := 0;
+	i := 0;
+	while (badTypes[i] <> 0) do
+	begin
+		same := 1;
+		j := 0;
+		c := badTypes[i];
+		while (c <> 32) do
+		begin
+			d := TVCnet::TypeText[j];
+			if (j >= TVCnet::TypeLen) then
+				same := 0;
+			if (c <> d) then
+				same := 0;
+			inc(i);
+			inc(j);
+			c := badTypes[i];
+		end;
+		inc(i);
+		if (same = 1) then
+			res := 1;
+	end;
+	badType := res;
+end;
+
+
+/**
+Egy oldal első darabja után: mit mondott a szerver. Más címre átirányítva a
+Url::Res az új cím, és moved = 1. Régi firmware-nél nem tudni semmit.
+**/
+procedure checkPage();
+begin
+	if (TVCnet::Info() <> TVCnet::OK) then
+		return();
+	src := TVCnet::FinalUrl;
+	if (src[0] <> 0) then
+		if (Url::Same(src, #Url::Ref) = 0) then
+		begin
+			Url::CopyStr(src, #Url::Res);
+			moved := 1;
+		end;
+	if (badType() = 1) then
+	begin
+		// a típus a hibaoldalra kerül
+		TVCnet::copyBytes(TVCnet::TypeText, #typeName, TVCnet::TypeLen);
+		typeName[TVCnet::TypeLen] := 0;
+		TVCnet::Close();
+		status := REFUSED;
+	end;
+end;
+
+
+/**
+Az Url::Ref letöltése a To_ címre, legfeljebb Max byte. A status az utolsó
+TVCnet állapot: LAST, ha rendben véget ért. A gotLen a hossza. IsPage = 1: a
+típusát és a végső címét is ellenőrzi.
+**/
+procedure fetch(To_ : pointer; Max : integer; IsPage : byte);
+var
+	ask, n : byte;
+begin
+	gotLen := 0;
+	dest := To_;
+	Ui::Message(#txConnect);
+	status := TVCnet::Get(#Url::Ref);
+	if (status = TVCnet::OK) then
+	begin
+		status := TVCnet::DATA;
+		while (status = TVCnet::DATA) do
+		begin
+			if (Max = 0) then
+			begin
+				TVCnet::Close();
+				cut := 1;
+				status := TVCnet::LAST;
+			end
+			else
+			begin
+				ask := 255;
+				if (Max < 255) then
+					ask := lo(Max);
+				status := TVCnet::WaitNext(ask);
+				if ((status = TVCnet::DATA) or (status = TVCnet::LAST)) then
+				begin
+					n := TVCnet::ReplyLen;
+					TVCnet::copyBytes(TVCnet::Reply, dest, n);
+					dest := dest + n;
+					gotLen := gotLen + n;
+					Max := Max - n;
+					showProgress();
+					// az első darab még a TVCnet pufferében volt, most már kérdezhet
+					if ((IsPage = 1) and (gotLen = n)) then
+						checkPage();
+				end;
+				if (status = TVCnet::DATA) then
+					if (TVCnet::EscPressed() = 1) then
+						status := TVCnet::ABORTED;
+			end;
+		end;
+		if (status = TVCnet::ABORTED) then
+			TVCnet::Close();
+	end;
+end;
+
+
+// ---------------------------------------------------------------------
+// Stíluslapok
+// ---------------------------------------------------------------------
+
+/**
+A gép stíluslapja (Url::Ref) a gyorstárból vagy a hálózatról, a pool elejére;
+rákerül az oldal stílusára. Egy hiányzó stíluslap nem hiba.
+**/
+procedure siteStyle();
+var
+	i, j, k, slot, off, ok : byte;
+	n : integer;
+begin
+	slot := 255;
+	for i := 0 to 4 do
+	begin
+		off := i << 6;
+		src := #siteKey;
+		src := src + off;
+		if (src[0] <> 0) then
+			if (Url::Same(src, #Url::Ref) = 1) then
+				slot := i;
+	end;
+	ok := 1;
+	if (slot <> 255) then
+	begin
+		off := slot << 4;
+		for i := 0 to 16 do
+		begin
+			j := off + i;
+			Style::wc[i] := siteColor[j];
+			Style::wf[i] := siteFlag[j];
+		end;
+	end
+	else
+	begin
+		Style::ClearWork();
+		n := Pool::RawStart - PAGE;
+		if (n > 4096) then
+			n := 4096;
+		k := cut;
+		fetch(PAGE, n, 0);
+		cut := k;
+		if (status = TVCnet::LAST) then
+			Style::ParseSheet(PAGE, gotLen)
+		else
+		if (status <> TVCnet::ERR_HTTP) then
+			ok := 0;
+		// 63 karakternél hosszabb címet nem jegyez meg
+		i := 0;
+		while (Url::Ref[i] <> 0) do
+			inc(i);
+		if ((ok = 1) and (i < 64)) then
+		begin
+			off := siteNext << 6;
+			src := #siteKey;
+			src := src + off;
+			Url::CopyStr(#Url::Ref, src);
+			off := siteNext << 4;
+			for i := 0 to 16 do
+			begin
+				j := off + i;
+				siteColor[j] := Style::wc[i];
+				siteFlag[j] := Style::wf[i];
+			end;
+			inc(siteNext);
+			if (siteNext = SITES) then
+				siteNext := 0;
+		end;
+	end;
+	if (ok = 1) then
+		Style::Apply();
+end;
+
+
+// ---------------------------------------------------------------------
+// Megjelenítés
+// ---------------------------------------------------------------------
+
+/**
+A pool elején lévő gotLen byte feldolgozása és kirajzolása a Row. sortól.
+**/
+procedure render(Row : integer);
+var
+	b : byte;
+	space : integer;
+begin
+	Ui::Message(#txParse);
+	pageLen := gotLen;
+	Pool::Reset();
+	Pool::MoveToTop(gotLen);
+	if (Parse::Local = 0) then
+	begin
+		Url::CopyStr(#Url::Base, #Url::Res);
+		Url::SiteSheet();
+		siteStyle();
+	end;
+	Parse::Header();
+	if (Parse::StyleUrl[0] <> 0) then
+	begin
+		Parse::SaveWork();
+		Url::CopyStr(#Parse::StyleUrl, #Url::Ref);
+		Url::Resolve();
+		if (Url::IsWeb() = 1) then
+		begin
+			Url::Request();
+			space := Pool::RawStart - PAGE;
+			b := cut;
+			fetch(PAGE, space, 0);
+			cut := b;
+			if (status = TVCnet::LAST) then
+			begin
+				Style::ParseSheet(PAGE, gotLen);
+				Style::Apply();
+			end;
+		end;
+		Parse::LoadWork();
+	end;
+	Style::Apply();
+	Focus::Clear();
+	Parse::Body();
+	if (Pool::Full = 1) then
+		cut := 1;
+	// a régi kép ne villanjon fel az új színekkel
+	Screen::Clear();
+	Palette::Choose(Style::RoleColor(Style::BG), Style::RoleColor(Style::LINK));
+	b := Style::RoleColor(Style::BORDER);
+	b := Palette::tvcColor[b];
+	sysPtr := $0B4F;
+	sysPtr[0] := b << 1;
+	View::BarOn := 0;
+	View::GoTo(Row);
+	if (cut = 1) then
+		Ui::Message(#txCut)
+	else
+	if (Parse::HasForm = 1) then
+		Ui::Message(#txForm);
+end;
+
+
+/**
+0-val lezárt szöveg a wp-re; a wp a végére áll.
+**/
+procedure write(Text : pointer);
+var
+	c : byte;
+begin
+	src := Text;
+	c := src[0];
+	while (c <> 0) do
+	begin
+		wp[0] := c;
+		wp := wp + 1;
+		src := src + 1;
+		c := src[0];
+	end;
+end;
+
+
+procedure writeNumber(N : integer);
+var
+	d : byte;
+begin
+	d := 48;
+	while (N >= 100) do
+	begin
+		N := N - 100;
+		inc(d);
+	end;
+	wp[0] := d;
+	wp := wp + 1;
+	d := 48;
+	while (N >= 10) do
+	begin
+		N := N - 10;
+		inc(d);
+	end;
+	wp[0] := d;
+	wp := wp + 1;
+	d := lo(N);
+	wp[0] := d + 48;
+	wp := wp + 1;
+end;
+
+
+procedure writeNewLine();
+begin
+	wp[0] := 10;
+	wp := wp + 1;
+	wp[0] := 10;
+	wp := wp + 1;
+end;
+
+
+/**
+A saját oldalak közös része: a pool elején, a wp-ig álló szöveg megjelenítése.
+**/
+procedure renderLocal(Row : integer);
+begin
+	gotLen := wp;
+	gotLen := gotLen - PAGE;
+	Style::StartPage();
+	Parse::Local := 1;
+	render(Row);
+	Parse::Local := 0;
+end;
+
+
+/**
+Hibaoldal a status alapján: az ok, a cím és egy link az újrapróbáláshoz.
+**/
+procedure errorPage();
+begin
+	msg := #erOther;
+	if (status = TVCnet::NO_REPLY) then msg := #erReply;
+	if (status = TVCnet::ERR_NOWIFI) then msg := #erWifi;
+	if (status = TVCnet::ERR_DNS) then msg := #erDns;
+	if (status = TVCnet::ERR_CONNECT) then msg := #erConnect;
+	if (status = TVCnet::ERR_HTTP) then msg := #erHttp;
+	if (status = TVCnet::ERR_LOST) then msg := #erLost;
+	if (status = TVCnet::TIMEOUT) then msg := #erLost;
+	if (status = TVCnet::ABORTED) then msg := #erAbort;
+	if (status = REFUSED) then msg := #erType;
+	wp := PAGE;
+	write(#Pages::errorHead);
+	write(msg);
+	if (status = TVCnet::ERR_HTTP) then
+		writeNumber(TVCnet::HttpStatus);
+	if (status = REFUSED) then
+		write(#typeName);
+	writeNewLine();
+	write(#Url::Base);
+	writeNewLine();
+	write(#erRetry);
+	write(#Url::Base);
+	wp[0] := 41;
+	wp := wp + 1;
+	cut := 0;
+	renderLocal(0);
+	failed := 1;
+end;
+
+
+/**
+Egy könyvjelző neve a wp-re; ami jelölésnek számítana, az elé '\\' kerül. A
+név végét sorvég vagy 0 jelzi.
+**/
+procedure writeName(Text : pointer);
+var
+	i, c : byte;
+begin
+	i := 0;
+	c := Text[0];
+	while (c > 31) do
+	begin
+		if (c = 91) then c := 40;
+		if (c = 93) then c := 41;
+		if (Parse::isPunct(c) = 1) then
+		begin
+			wp[0] := 92;
+			wp := wp + 1;
+		end;
+		wp[0] := c;
+		wp := wp + 1;
+		inc(i);
+		c := Text[i];
+	end;
+end;
+
+
+/**
+A kezdőlap szövege a pool elejére, a könyvjelzőkkel.
+**/
+procedure homePage();
+var
+	more, n : byte;
+	a : integer;
+begin
+	wp := PAGE;
+	write(#Pages::homeHead);
+	more := Config::FindLine(0, 66);
+	if (more = 1) then
+	begin
+		wp[0] := 10;
+		wp[1] := 35;
+		wp[2] := 35;
+		wp[3] := 32;
+		wp := wp + 4;
+		write(#hdMarks);
+		writeNewLine();
+	end;
+	while (more = 1) do
+	begin
+		// "* [név](cím)"
+		wp[0] := 42;
+		wp[1] := 32;
+		wp[2] := 91;
+		wp := wp + 3;
+		Config::CopyUrl(#Url::Ref);
+		n := 0;
+		while (Url::Ref[n] <> 0) do
+			inc(n);
+		msg := #Config::text;
+		msg := msg + Config::Line;
+		msg := msg + n;
+		msg := msg + 2;
+		// név nélkül a cím látszik
+		if (msg[0] = 32) then
+		begin
+			msg := msg + 1;
+			writeName(msg);
+		end;
+		wp[0] := 93;
+		wp[1] := 40;
+		wp := wp + 2;
+		write(#Url::Ref);
+		wp[0] := 41;
+		wp[1] := 10;
+		wp := wp + 2;
+		a := Config::After(Config::Line);
+		more := Config::FindLine(a, 66);
+	end;
+	write(#Pages::homeKeys);
+end;
+
+
+/**
+A Url::Res című oldal betöltése (üres: a kezdőlap), a Row. sortól mutatva.
+Utána a Url::Base a mostani oldal címe.
+**/
+procedure loadPage(Row : integer);
+begin
+	Url::CopyStr(#Url::Res, #Url::Base);
+	cut := 0;
+	failed := 0;
+	if (Url::Base[0] = 0) then
+	begin
+		homePage();
+		renderLocal(Row);
+	end
+	else
+	begin
+		Style::StartPage();
+		Url::Request();
+		moved := 0;
+		fetch(PAGE, ROOM, 1);
+		// Egy könyvtárra átirányítva a szerver a saját HTML kezdőlapját adhatja;
+		// a 8TML kezdőlap neve index.8tml (specifikáció 9.1).
+		if ((status = REFUSED) and (moved = 1)) then
+		begin
+			Url::Request();
+			if (Url::Same(#Url::Ref, #Url::Res) = 0) then
+				fetch(PAGE, ROOM, 1);
+		end;
+		if ((moved = 1) and (status = TVCnet::LAST)) then
+			Url::CopyStr(#Url::Res, #Url::Base);
+		if (status = TVCnet::LAST) then
+			render(Row)
+		else
+			errorPage();
+	end;
+end;
+
+
+// ---------------------------------------------------------------------
+// Kezelés
+// ---------------------------------------------------------------------
+
+/**
+Új oldal (Url::Res) az előzmények végére.
+**/
+procedure navigate();
+begin
+	History::SaveRow(View::TopRow);
+	loadPage(0);
+	History::Push(#Url::Base);
+end;
+
+
+procedure openLink();
+var
+	n : byte;
+	a : integer;
+begin
+	n := Focus::Selected;
+	if (n <> Focus::NONE) then
+	begin
+		a := Focus::Url[n];
+		Url::CopyStr(a, #Url::Ref);
+		Url::Resolve();
+		if (Url::IsWeb() = 1) then
+			navigate()
+		else
+			Ui::Message(#txNotWeb);
+	end;
+end;
+
+
+procedure pickLink(Dir : byte);
+var
+	n : byte;
+	a : integer;
+begin
+	n := View::NextLink(Dir);
+	if (n = Focus::NONE) then
+		Ui::Message(#txNoLink)
+	else
+	begin
+		View::Select(n);
+		a := Focus::Url[n];
+		Ui::Message(a);
+	end;
+end;
+
+
+procedure enterAddress();
+begin
+	Url::CopyStr(#Url::Base, #Url::Ref);
+	if (Ui::Edit(#txPrompt, #Url::Ref, 240) = 1) then
+	begin
+		Url::Res[0] := 0;
+		if (Url::Ref[0] <> 0) then
+			Url::FromTyped();
+		navigate();
+	end
+	else
+		View::hideBar();
+end;
+
+
+procedure openEntry(Found : byte; Text : pointer);
+var
+	a : integer;
+begin
+	if (Found = 1) then
+	begin
+		a := History::EntryUrl();
+		Url::CopyStr(a, #Url::Res);
+		loadPage(History::Row());
+	end
+	else
+		Ui::Message(Text);
+end;
+
+
+/**
+A mostani oldal a könyvjelzők közé.
+**/
+procedure addMark();
+begin
+	if ((Url::Base[0] = 0) or (failed = 1)) then
+		Ui::Message(#txNoMark)
+	else
+	if (Config::HasMark(#Url::Base) = 1) then
+		Ui::Message(#txKnown)
+	else
+	if (Config::AddLine(66, #Url::Base, #Parse::Title) = 0) then
+		Ui::Message(#txFull)
+	else
+	if (Config::Save() = 1) then
+		Ui::Message(#txMarked)
+	else
+		Ui::Message(#txNoSave);
+end;
+
+
+/**
+A kezdőlapon kiválasztott könyvjelző törlése.
+**/
+procedure removeMark();
+var
+	n, ok : byte;
+	a : integer;
+begin
+	n := Focus::Selected;
+	if ((Url::Base[0] <> 0) or (n = Focus::NONE)) then
+		return();
+	a := Focus::Url[n];
+	if (Config::RemoveMark(a) = 0) then
+		Ui::Message(#txNotMark)
+	else
+	begin
+		ok := Config::Save();
+		Url::Res[0] := 0;
+		loadPage(View::TopRow);
+		if (ok = 1) then
+			Ui::Message(#txRemoved)
+		else
+			Ui::Message(#txNoSave);
+	end;
+end;
+
+
+procedure listLinks();
+var
+	n : byte;
+begin
+	if (Focus::Count = 0) then
+		Ui::Message(#txNoLink)
+	else
+	begin
+		n := Lists::PickLink();
+		View::BarOn := 0;
+		if (n = Focus::NONE) then
+			View::Draw()
+		else
+		begin
+			// ha nem nyitható meg, az oldal a kiválasztott linkkel látszik
+			Focus::Selected := n;
+			View::Draw();
+			openLink();
+		end;
+	end;
+end;
+
+
+/**
+Az adatlap egy sora: címke és szöveg.
+**/
+procedure infoText(Row_ : byte; Name, Text : pointer);
+begin
+	Ui::Begin_();
+	Ui::Char(32);
+	Ui::Add(Name);
+	Ui::Add(Text);
+	Ui::ShowAt(Row_);
+end;
+
+
+/**
+Az oldal adatai és a kezdőoldal beállítása.
+**/
+procedure infoScreen();
+var
+	k, go, i : byte;
+	n : integer;
+begin
+	go := 1;
+	while (go = 1) do
+	begin
+		Ui::Inverse := 0;
+		for i := 1 to 23 do
+		begin
+			Ui::Begin_();
+			Ui::ShowAt(i);
+		end;
+		infoText(2, #inName, #Parse::Title);
+		infoText(4, #inUrl, #Url::Base);
+		// a hosszú cím folytatása
+		i := 0;
+		while (Url::Base[i] <> 0) do
+			inc(i);
+		if (i > 34) then
+		begin
+			msg := #Url::Base;
+			msg := msg + 34;
+			infoText(5, #txSpace, msg);
+		end;
+		Ui::Begin_();
+		Ui::Char(32);
+		Ui::Add(#inSize);
+		Ui::Number(pageLen);
+		Ui::Add(#inRows);
+		Ui::Number(Pool::RowCount);
+		Ui::ShowAt(7);
+		Ui::Begin_();
+		Ui::Char(32);
+		Ui::Add(#inLinks);
+		Ui::Number(Focus::Count);
+		Ui::ShowAt(8);
+		Ui::Begin_();
+		Ui::Char(32);
+		Ui::Add(#inFree);
+		n := Pool::END_ADDR - Pool::RecEnd;
+		Ui::Number(n);
+		Ui::Add(#txBytes);
+		Ui::ShowAt(9);
+		Ui::Begin_();
+		Ui::Char(32);
+		Ui::Add(#inNet);
+		Ui::Number(TVCnet::Version);
+		Ui::ShowAt(11);
+		infoText(13, #inStart, #txSpace);
+		if (Config::FindLine(0, 72) = 1) then
+		begin
+			Config::CopyUrl(#Url::Ref);
+			infoText(14, #txSpace, #Url::Ref);
+		end
+		else
+			infoText(14, #txSpace, #inHome);
+		infoText(16, #inSet, #txSpace);
+		infoText(17, #inReset, #txSpace);
+		Ui::Inverse := 128;
+		infoText(0, #inTitle, #txSpace);
+		infoText(23, #inBack, #txSpace);
+		k := Console::GetKey();
+		if ((k = 27) or (k = 0)) then
+			go := 0;
+		k := k | 32;
+		if (((k = 115) or (k = 97)) and (failed = 0)) then
+		begin
+			Url::Ref[0] := 0;
+			if (k = 115) then
+				Url::CopyStr(#Url::Base, #Url::Ref);
+			Config::SetStart(#Url::Ref);
+			if (Config::Save() = 0) then
+			begin
+				Ui::Message(#txNoSave);
+				Console::GetKey();
+			end;
+		end;
+	end;
+	View::BarOn := 0;
+	View::Draw();
+end;
+
+
+procedure handle(K : byte);
+begin
+	if (K = $08) then
+		removeMark();
+	if (K = $18) then
+		View::LineDown();
+	if (K = $05) then
+		View::LineUp();
+	if (K = $20) then
+		View::PageDown();
+	if (K = $04) then
+		pickLink(1);
+	if (K = $13) then
+		pickLink(0);
+	if ((K = $0D) or (K = $06)) then
+		openLink();
+	if (K = $1B) then
+		View::hideBar();
+	// a betűk kis- és nagybetűvel is
+	K := K | 32;
+	if (K = 99) then
+		enterAddress();
+	if (K = 108) then
+		listLinks();
+	if (K = 107) then
+		addMark();
+	if (K = 105) then
+		infoScreen();
+	if (K = 102) then
+	begin
+		Url::CopyStr(#Url::Base, #Url::Res);
+		loadPage(View::TopRow);
+	end;
+	if (K = 118) then
+	begin
+		History::SaveRow(View::TopRow);
+		openEntry(History::GoBack(), #txNoBack);
+	end;
+	if (K = 101) then
+	begin
+		History::SaveRow(View::TopRow);
+		openEntry(History::GoForward(), #txNoForward);
+	end;
+	if (K = 104) then
+	begin
+		Url::Res[0] := 0;
+		navigate();
+	end;
+end;
+
+
+/**
+Az alap könyvjelzők, egyszer: a "V:1" sor jelzi, hogy már megvoltak, így egy
+törölt nem jön vissza. A következő mentés a tárolóba is kiírja őket.
+**/
+procedure addDefaults();
+begin
+	if (Config::FindLine(0, 86) = 1) then
+		return();
+	msg := #Pages::bookmarks;
+	while (msg[0] <> 0) do
+	begin
+		src := msg;
+		while (src[0] <> 0) do
+			src := src + 1;
+		src := src + 1;
+		if (Config::HasMark(msg) = 0) then
+			Config::AddLine(66, msg, src);
+		msg := src;
+		while (msg[0] <> 0) do
+			msg := msg + 1;
+		msg := msg + 1;
+	end;
+	Config::AddLine(86, #txOne, #txEmpty);
+end;
+
+
+begin
+	sysPtr := $0B4F;
+	oldBorder := sysPtr[0];
+	// a gyorstár üres: itt eddig a ROM képernyőmásolata volt
+	for key := 0 to 4 do
+	begin
+		wp := #siteKey;
+		wp := wp + (key << 6);
+		wp[0] := 0;
+	end;
+	Screen::Init();
+	Screen::Clear();
+	Palette::BarPattern := $F0;
+	// A TVCnet a leggyorsabb vonalon; ha az nem megy, a leglassabbon.
+	TVCnet::Speed := TVCnet::SPEED_FAST;
+	if (TVCnet::Ping() <> TVCnet::OK) then
+	begin
+		TVCnet::Speed := TVCnet::SPEED_SLOW;
+		TVCnet::Ping();
+	end;
+	Config::Load();
+	addDefaults();
+	Url::Res[0] := 0;
+	if (Config::FindLine(0, 72) = 1) then
+		Config::CopyUrl(#Url::Res);
+	navigate();
+	while (Console::Stop = 0) do
+	begin
+		asm("
+vv_wait:
+		");
+		key := Console::GetKey();
+		if (Console::Stop = 0) then
+			handle(key);
+	end;
+	// CTRL+ESC: vissza a BASIC-be, az U3 helyett megint a ROM-mal
+	asm("
+	ld a,$70                ;keep
+	ld ($0003),a            ;keep
+	out ($02),a
+	");
+	sysPtr := $0B4F;
+	sysPtr[0] := oldBorder;
+	asm("
+	xor a
+	out ($60),a
+	ld a,$50                ;keep
+	out ($61),a
+	ld a,$44                ;keep
+	out ($62),a
+	ld a,$41                ;keep
+	out ($63),a
+	");
+	Console::Cls();
+end.

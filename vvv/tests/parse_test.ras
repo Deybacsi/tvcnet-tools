@@ -1,0 +1,48 @@
+program ParseTest;
+/*
+  A parser tesztprogramja. A tests/parse_test.py a freeTVC monitorán át tölti
+  be az oldalt (8000h, U2) és a stíluslapokat (6800h, 7400h), és a pt_next
+  címkétől a pt_done-ig futtatja. Az eredmény a pool és a Focus táblái.
+*/
+@use "../unit/pool"
+@use "../unit/focus"
+@use "../unit/layout"
+@use "../unit/style"
+@use "../unit/parse"
+
+var
+	rawLen : integer = 0;
+	siteLen : integer = 0;
+	pageLen : integer = 0;
+	run : byte = 1;
+
+begin
+	while (run = 1) do
+	begin
+		asm("
+pt_next:
+		");
+		Pool::Reset();
+		Focus::Clear();
+		Style::StartPage();
+		if (siteLen <> 0) then
+		begin
+			Style::ParseSheet($6800, siteLen);
+			Style::Apply();
+		end;
+		Pool::MoveToTop(rawLen);
+		Parse::Header();
+		Parse::SaveWork();
+		if (pageLen <> 0) then
+		begin
+			Style::ParseSheet($7400, pageLen);
+			Style::Apply();
+		end;
+		Parse::LoadWork();
+		Style::Apply();
+		Parse::Body();
+		asm("
+pt_done:
+		");
+	end;
+end.

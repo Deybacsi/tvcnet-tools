@@ -1,0 +1,463 @@
+/*
+  Url: címek feloldása (8TML 9.1, RFC 3986 5.2)
+  =============================================
+
+  A Resolve() a Ref hivatkozást a Base címhez képest teljes címmé alakítja, a
+  Res-be. A címek 0-val lezárt szövegek, legfeljebb 250 karakterrel. A '#'
+  utáni részt elhagyja, a "." és ".." részeket feloldja.
+
+  A HTTP kérést a TVCnet rakja össze, ezért gép, port és út szétszedésére
+  itt nincs szükség.
+*/
+Unit Url;
+
+var
+	const LIMIT : byte = 250;
+	Base : array[256] of byte;
+	Ref : array[256] of byte;
+	Res : array[256] of byte;
+	o : byte = 0;                  // a Res hossza
+	fp : pointer;
+	tp : pointer;
+	sHttp : string = "http";
+	sIndex : string = "index.8tml";
+	sSite : string = "site.8ss";
+
+
+/**
+0-val lezárt szöveg másolása (legfeljebb LIMIT karakter).
+**/
+procedure CopyStr(From, To_ : pointer);
+var
+	i, c : byte;
+begin
+	i := 0;
+	c := From[0];
+	while ((c <> 0) and (i < LIMIT)) do
+	begin
+		To_[i] := c;
+		inc(i);
+		c := From[i];
+	end;
+	To_[i] := 0;
+end;
+
+
+/**
+Két 0-val lezárt szöveg egyezik-e (1).
+**/
+function Same(A, B : pointer) : byte;
+var
+	i, c, d, r : byte;
+begin
+	i := 0;
+	r := 2;
+	while (r = 2) do
+	begin
+		c := A[i];
+		d := B[i];
+		inc(i);
+		if (c <> d) then
+			r := 0
+		else
+		if (c = 0) then
+			r := 1;
+	end;
+	Same := r;
+end;
+
+
+/**
+A séma (pl. "http:") hossza a kettősponttal együtt, 0: nincs séma.
+**/
+function schemeLen(S : pointer) : byte;
+var
+	i, c, r : byte;
+begin
+	i := 0;
+	r := 0;
+	c := S[0];
+	c := c | 32;
+	while ((c >= 97) and (c <= 122)) do
+	begin
+		inc(i);
+		c := S[i];
+		if (c = 58) then
+		begin
+			r := i + 1;
+			c := 0;
+		end;
+		c := c | 32;
+	end;
+	schemeLen := r;
+end;
+
+
+/**
+Az út eleje: az első '/', '?' vagy a cím vége a "séma://gép" után.
+**/
+function pathStart(S : pointer) : byte;
+var
+	i, c : byte;
+begin
+	i := schemeLen(S);
+	if (i <> 0) then
+		if (S[i] = 47) then
+			i := i + 2;
+	c := S[i];
+	while ((c <> 0) and (c <> 47)) do
+	begin
+		if (c = 63) then
+			c := 0
+		else
+		begin
+			inc(i);
+			c := S[i];
+		end;
+	end;
+	pathStart := i;
+end;
+
+
+/**
+Egy karakter a Res végére.
+**/
+procedure put(C : byte);
+begin
+	if (o < LIMIT) then
+	begin
+		Res[o] := C;
+		inc(o);
+	end;
+end;
+
+
+/**
+A Base első N karaktere a Res-be.
+**/
+procedure putBase(N : byte);
+var
+	i, c : byte;
+begin
+	i := 0;
+	while (i < N) do
+	begin
+		c := Base[i];
+		put(c);
+		inc(i);
+	end;
+end;
+
+
+/**
+A Ref a Res végére, a '#'-ig.
+**/
+procedure putRef();
+var
+	i, c : byte;
+begin
+	i := 0;
+	c := Ref[0];
+	while ((c <> 0) and (c <> 35)) do
+	begin
+		put(c);
+		inc(i);
+		c := Ref[i];
+	end;
+end;
+
+
+/**
+A "." és ".." részek feloldása a Res útjában (a P. karaktertől, ami '/').
+**/
+procedure removeDots(P : byte);
+var
+	i, w, c, d, e, kind : byte;
+begin
+	i := P;
+	w := P;
+	// i: innen olvas (mindig '/'-en áll), w: ide ír
+	c := Res[i];
+	while (c = 47) do
+	begin
+		kind := 0;
+		d := Res[i + 1];
+		e := Res[i + 2];
+		if (d = 46) then
+		begin
+			if ((e = 47) or (e = 0)) then kind := 1;
+			if (e = 63) then kind := 1;
+			if (e = 46) then
+			begin
+				e := Res[i + 3];
+				if ((e = 47) or (e = 0)) then kind := 2;
+				if (e = 63) then kind := 2;
+			end;
+		end;
+		if (kind = 0) then
+		begin
+			Res[w] := 47;
+			inc(w);
+			inc(i);
+			c := Res[i];
+			while ((c <> 0) and (c <> 47)) do
+			begin
+				if (c = 63) then
+					break;
+				Res[w] := c;
+				inc(w);
+				inc(i);
+				c := Res[i];
+			end;
+		end
+		else
+		begin
+			i := i + kind;
+			inc(i);
+			if (kind = 2) then
+			begin
+				// az utolsó rész elhagyása, legfeljebb a gyökérig
+				while (w > P) do
+				begin
+					dec(w);
+					if (Res[w] = 47) then
+						break;
+				end;
+			end;
+			c := Res[i];
+			if (c <> 47) then
+			begin
+				// "/." vagy "/.." volt a vége: '/' marad
+				Res[w] := 47;
+				inc(w);
+			end;
+		end;
+	end;
+	// a lekérdezés (?...) változatlan
+	while (c <> 0) do
+	begin
+		Res[w] := c;
+		inc(w);
+		inc(i);
+		c := Res[i];
+	end;
+	Res[w] := 0;
+end;
+
+
+/**
+Res := Ref a Base-hez képest.
+**/
+procedure Resolve();
+var
+	i, n, c, slash : byte;
+begin
+	o := 0;
+	c := Ref[0];
+	if (schemeLen(#Ref) <> 0) then
+		putRef()
+	else
+	begin
+		n := pathStart(#Base);
+		if (c = 47) then
+		begin
+			if (Ref[1] = 47) then
+				n := schemeLen(#Base);
+			putBase(n);
+			putRef();
+		end
+		else
+		begin
+			// az út vége, és az utolsó '/' utáni hely
+			slash := n;
+			i := n;
+			c := Base[i];
+			while ((c <> 0) and (c <> 63)) do
+			begin
+				inc(i);
+				if (c = 47) then
+					slash := i;
+				c := Base[i];
+			end;
+			c := Ref[0];
+			if ((c = 0) or (c = 35)) then
+			begin
+				i := 0;
+				while (Base[i] <> 0) do
+					inc(i);
+				putBase(i);
+			end
+			else
+			if (c = 63) then
+			begin
+				putBase(i);
+				putRef();
+			end
+			else
+			begin
+				putBase(slash);
+				if (slash = n) then
+					put(47);
+				putRef();
+			end;
+		end;
+	end;
+	Res[o] := 0;
+	// a '#' a Base-ből jött címben sem maradhat
+	i := 0;
+	c := Res[0];
+	while ((c <> 0) and (c <> 35)) do
+	begin
+		inc(i);
+		c := Res[i];
+	end;
+	Res[i] := 0;
+	n := pathStart(#Res);
+	if (Res[n] = 47) then
+		removeDots(n);
+end;
+
+
+/**
+A Res http:// vagy https:// cím-e (1).
+**/
+function IsWeb() : byte;
+var
+	i, c, d, n, r : byte;
+begin
+	n := schemeLen(#Res);
+	r := 0;
+	if ((n = 5) or (n = 6)) then
+	begin
+		r := 1;
+		for i := 0 to 4 do
+		begin
+			c := Res[i];
+			c := c | 32;
+			d := sHttp[i];
+			if (c <> d) then
+				r := 0;
+		end;
+		if (n = 6) then
+		begin
+			c := Res[4];
+			c := c | 32;
+			if (c <> 115) then
+				r := 0;
+		end;
+		if (Res[n] <> 47) then r := 0;
+		if (Res[n + 1] <> 47) then r := 0;
+		if (Res[n + 2] = 0) then r := 0;
+	end;
+	IsWeb := r;
+end;
+
+
+/**
+A begépelt Ref teljes cím legyen: séma nélkül "http://" kerül elé. A Res-be.
+**/
+procedure FromTyped();
+var
+	i, c : byte;
+begin
+	o := 0;
+	i := schemeLen(#Ref);
+	// "gép:8080" nem séma: utána nem "//" áll
+	if (i <> 0) then
+		if (Ref[i] <> 47) then
+			i := 0;
+	if (i = 0) then
+	begin
+		for i := 0 to 4 do
+		begin
+			c := sHttp[i];
+			put(c);
+		end;
+		put(58);
+		put(47);
+		put(47);
+	end;
+	putRef();
+	Res[o] := 0;
+end;
+
+
+/**
+A letöltendő cím a Res-ből a Ref-be: egy gépnév vagy egy '/'-re végződő út
+után index.8tml.
+**/
+procedure Request();
+var
+	i, c, last, k : byte;
+begin
+	i := pathStart(#Res);
+	last := 0;
+	k := 0;
+	c := Res[k];
+	while (c <> 0) do
+	begin
+		if (k >= i) then
+			if (c = 63) then
+				break;
+		Ref[k] := c;
+		last := c;
+		inc(k);
+		c := Res[k];
+	end;
+	i := pathStart(#Res);
+	o := k;
+	if (k = i) then
+	begin
+		Ref[o] := 47;
+		inc(o);
+		last := 47;
+	end;
+	if (last = 47) then
+	begin
+		i := 0;
+		while (sIndex[i] <> 0) do
+		begin
+			Ref[o] := sIndex[i];
+			inc(o);
+			inc(i);
+		end;
+	end;
+	c := Res[k];
+	while ((c <> 0) and (o < 254)) do
+	begin
+		Ref[o] := c;
+		inc(o);
+		inc(k);
+		c := Res[k];
+	end;
+	Ref[o] := 0;
+end;
+
+
+/**
+A Res gépének stíluslapja ("http://gép/site.8ss") a Ref-be.
+**/
+procedure SiteSheet();
+var
+	i, k : byte;
+begin
+	k := pathStart(#Res);
+	i := 0;
+	while (i < k) do
+	begin
+		Ref[i] := Res[i];
+		inc(i);
+	end;
+	Ref[k] := 47;
+	inc(k);
+	i := 0;
+	while (sSite[i] <> 0) do
+	begin
+		Ref[k] := sSite[i];
+		inc(k);
+		inc(i);
+	end;
+	Ref[k] := 0;
+end;
+
+end.

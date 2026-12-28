@@ -1,0 +1,122 @@
+/*
+  Lists: teljes képernyős linklista
+  =================================
+
+  Fent a cím, lent a billentyűk, közte 22 sor. A pool és az oldal közben
+  változatlan, bezárás után elég újrarajzolni.
+
+  Előtte: @use "focus", "screen", "view", "ui", "Console"
+*/
+Unit Lists;
+
+var
+	const PAGE : byte = 22;
+	top : byte = 0;
+	sel : byte = 0;
+	txTitle : string = ("Linkek az oldalon", 58, " ");
+	txKeys : string = ("nyilak  RETURN", 58, " megnyit", $90, "s  ESC", 58, " bez", $90, "r", $90, "s");
+
+
+procedure item(N : byte);
+var
+	r : byte;
+	a : integer;
+begin
+	r := N - top;
+	inc(r);
+	Ui::Begin_();
+	Ui::Inverse := 0;
+	if ((N = sel) and (N < Focus::Count)) then
+		Ui::Inverse := 128;
+	if (N < Focus::Count) then
+	begin
+		Ui::Char(32);
+		a := Focus::Url[N];
+		Ui::Add(a);
+	end;
+	Ui::ShowAt(r);
+	Ui::Inverse := 128;
+end;
+
+
+procedure drawItems();
+var
+	i, n : byte;
+begin
+	for i := 0 to 22 do
+	begin
+		n := top + i;
+		item(n);
+	end;
+end;
+
+
+/**
+Kiválasztás a linkek közül; a sorszáma, vagy NONE (ESC).
+**/
+function PickLink() : byte;
+var
+	k, old, r, go : byte;
+begin
+	sel := Focus::Selected;
+	if (sel = Focus::NONE) then
+		sel := 0;
+	top := 0;
+	while (sel - top >= PAGE) do
+		top := top + 11;
+	Ui::Begin_();
+	Ui::Char(32);
+	Ui::Add(#txTitle);
+	Ui::Number(Focus::Count);
+	Ui::ShowAt(0);
+	drawItems();
+	Ui::Message(#txKeys);
+	r := Focus::NONE;
+	go := 1;
+	while (go = 1) do
+	begin
+		k := Console::GetKey();
+		old := sel;
+		if (k = $18) then
+		begin
+			inc(sel);
+			if (sel >= Focus::Count) then
+				sel := old;
+		end;
+		if (k = $05) then
+			if (sel > 0) then
+				dec(sel);
+		if (sel <> old) then
+		begin
+			if (sel < top) then
+			begin
+				old := 11;
+				if (top < 11) then
+					old := top;
+				top := top - old;
+				drawItems();
+			end
+			else
+			if (sel - top >= PAGE) then
+			begin
+				top := top + 11;
+				drawItems();
+			end
+			else
+			begin
+				item(old);
+				item(sel);
+			end;
+		end;
+		if ((k = 13) or (k = 6)) then
+		begin
+			r := sel;
+			go := 0;
+		end;
+		if ((k = 27) or (k = 0)) then
+			go := 0;
+	end;
+	PickLink := r;
+end;
+
+end.

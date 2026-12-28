@@ -1,0 +1,71 @@
+/*
+  Focus: az oldal linkjei sorrendben, a helyükkel
+  ===============================================
+
+  Űrlapmezők egyelőre nincsenek. Egy link több sorra is átnyúlhat: az első
+  és az utolsó karakterének a sorát és az oszlopát jegyezzük meg.
+*/
+Unit Focus;
+
+var
+	const MAX : byte = 100;
+	const NONE : byte = 255;
+
+	Count : byte = 0;
+	Selected : byte = 255;
+	Url : array[100] of integer;    // a cím (0-val lezárva) a poolban
+	FirstRow : array[100] of integer;
+	Rows : array[100] of byte;      // ennyi további sorra nyúlik át
+	FirstCol : array[100] of byte;
+	LastCol : array[100] of byte;
+
+
+procedure Clear();
+begin
+	Count := 0;
+	Selected := NONE;
+end;
+
+
+/**
+Új link; a sorszáma, vagy NONE, ha betelt a tábla.
+**/
+function Add(Addr : integer) : byte;
+var
+	n : byte;
+begin
+	n := NONE;
+	if (Count < MAX) then
+	begin
+		n := Count;
+		Url[n] := Addr;
+		FirstRow[n] := $FFFF;
+		Rows[n] := 0;
+		FirstCol[n] := 0;
+		LastCol[n] := 0;
+		inc(Count);
+	end;
+	Add := n;
+end;
+
+
+/**
+Az N. link egy karaktere a Row. sor Col. oszlopában van (sorrendben hívva).
+**/
+procedure Touch(N : byte; Row : integer; Col : byte);
+var
+	w : integer;
+begin
+	w := FirstRow[N];
+	if (w = $FFFF) then
+	begin
+		FirstRow[N] := Row;
+		FirstCol[N] := Col;
+		w := Row;
+	end;
+	w := Row - w;
+	Rows[N] := lo(w);
+	LastCol[N] := Col;
+end;
+
+end.

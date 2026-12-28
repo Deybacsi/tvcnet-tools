@@ -1,0 +1,492 @@
+/*
+  TVCflash unit TRSE-hez (Videoton TV Computer)
+  =============================================
+
+  A TVCnet saját fájltárolója (a modul flash-én, kb. 100 KB) a TVC-ről. A
+  fájlokat a TVCnet a 4-es protokoll verziótól adja (FLIST, FREAD, FWRITE,
+  FDEL parancs, a TVCnet repó PROTOKOLL.md-je); ez a unit a tvcnet unit
+  Cmd() függvényével küldi őket, ezért a programnak a tvcnet unitot is
+  használnia kell (előbb azt):
+
+      @use "unit/tvcnet"
+      @use "unit/tvcflash"
+
+  A tároló egyetlen mappa, 8.3-as, nagybetűs nevekkel (könyvtár nincs). A
+  menü a .CAS fájlokat a beépített programok után felsorolja és el is
+  indítja; a PC a TVCnet weboldalán (és a PCnet-tel) éri el ugyanezt.
+
+  A függvények neve és működése a NanoSD unitéval egyezik (Detect,
+  ListFirst/ListNext/ListStop, OpenRead/ReadChunk/CloseRead,
+  Create/Write/CloseWrite, Delete, Pwd, ChDir), így egy program kis
+  változtatással bármelyik tárolót kezelheti. Az eltérések:
+
+  - a ReadChunk() legfeljebb READ_MAX, a Write() legfeljebb WRITE_MAX byte-ot
+    visz egyszerre (a NanoSD-nél mindkettő 64);
+  - a .CAS fájlok úgy jönnek és mennek, ahogy vannak, a fejlécükkel együtt
+    (a NanoSD olvasáskor levágja a fejlécet);
+  - az írás mindig felülír (a NanoSD hozzáfűz);
+  - a Pwd() mindig "/", a ChDir() csak a "/"-t fogadja, MkDir és RmDir
+    nincs.
+
+  Az olvasás és az írás a TVCnet-en állapot nélküli: minden kérés a fájl
+  nevét és a helyet (offset) is viszi. Ezért nincs nyitott fájl a TVCnet-en,
+  egy félbehagyott olvasás nem hagy semmit maga után.
+*/
+Unit TVCflash;
+
+var
+	// ----------------------------------------------------------------
+	// Eredménykódok (a NanoSD unit kódjaival egyező jelentéssel)
+	// ----------------------------------------------------------------
+	const OK : byte = $00;
+	const END_OF_LIST : byte = $01;       // ListFirst/ListNext: nincs több bejegyzés
+	const NO_CARD : byte = $FE;           // nincs TVCnet, vagy a firmware-ben nincs fájltároló
+	const ST_FILE_NOT_FOUND : byte = $82; // nincs ilyen fájl (mint a NanoSD 82h-ja)
+	// A többi hibakód a TVCnet állapota, pl.:
+	const ST_PARAM : byte = $41;          // hibás név vagy hely
+	const ST_FULL : byte = $48;           // betelt a tároló
+	const ST_STORE : byte = $49;          // a tároló nem érhető el, vagy hibát jelzett
+
+	// A TVCnet parancsai (a tvcnet unit a 4-es protokoll verziótól)
+	const CMD_FLIST : byte = $40;
+	const CMD_FREAD : byte = $41;
+	const CMD_FWRITE : byte = $42;
+	const CMD_FDEL : byte = $43;
+
+	// Egy ReadChunk(), illetve Write() legfeljebb ennyi byte. A Write() egy
+	// TVCnet keretbe fér: 255 - hely (4) - a név hossza (1) - a név (12).
+	const READ_MAX : byte = 240;
+	const WRITE_MAX : byte = 238;
+
+	// Egy könyvtárbejegyzés (ListFirst/ListNext után), mint a NanoSD-nél, 17 byte:
+	//   0-11: név 8.3 alakban, szóközzel kiegészítve
+	//   12:   1 = fájl (könyvtár nincs)
+	//   13-16: méret, alsó byte először
+	Entry : array[17] of byte;
+	// OpenRead() után a fájl mérete, alsó byte először (a .CAS fejléccel együtt)
+	FileSize : array[4] of byte;
+	// Detect() után: hány fájl van, és a szabad hely, alsó byte először
+	FileCount : byte = 0;
+	FreeBytes : array[4] of byte;
+	// A "verzió" szövege, mint a NanoSD-nél: "TVCnet flash"
+	Version : string = "TVCnet flash";
+	// 1: a Detect() megtalálta a tárolót
+	Present : byte = 0;
+
+	// Belső állapot
+	nameBuf : array[13] of byte;   // a nyitott fájl neve, 0-val lezárva
+	nameLen : byte = 0;
+	pos : array[4] of byte;        // a következő olvasás vagy írás helye
+	req : array[256] of byte;      // a kérés összerakása
+	page : array[256] of byte;     // a lista utolsó lapja (a TVCnet válasza)
+	pageCount : byte = 0;          // a lapon lévő bejegyzések
+	pageIdx : byte = 0;            // a következő bejegyzés a lapon
+	listBase : byte = 0;           // a lap első bejegyzésének sorszáma
+	listTotal : byte = 0;          // az összes fájl
+	listOn : byte = 0;
+	st : byte = 0;
+
+
+/**
+Belső: a TVCnet állapota a unit kódjára fordítva.
+**/
+function mapStatus(S : byte) : byte;
+var
+	res : byte;
+begin
+	res := S;
+	if (S = $47) then
+		res := ST_FILE_NOT_FOUND;
+	if (S = TVCnet::ERR_UNKNOWN) then
+		res := NO_CARD;
+	if (S = TVCnet::NO_REPLY) then
+		res := NO_CARD;
+	mapStatus := res;
+end;
+
+
+/**
+Belső: a név átvétele a nameBuf-ba: a kezdő '/' nélkül, nagybetűvel,
+legfeljebb 12 karakter. 0, ha üres vagy túl hosszú (a többit a TVCnet
+ellenőrzi).
+**/
+function takeName(Path : pointer) : byte;
+var
+	i, j, ch : byte;
+begin
+	i := 0;
+	if (Path[0] = 47) then
+		i := 1;
+	j := 0;
+	while ((Path[i] <> 0) and (j < 13)) do
+	begin
+		ch := Path[i];
+		if ((ch >= 97) and (ch <= 122)) then
+			ch := ch - 32;
+		nameBuf[j] := ch;
+		inc(i);
+		inc(j);
+	end;
+	if (j > 12) then
+		j := 0;
+	nameBuf[j] := 0;
+	nameLen := j;
+	takeName := j;
+end;
+
+
+/**
+Belső: a pos-hoz hozzáad N-et (32 bites összeadás byte-onként, átvitellel).
+**/
+procedure addPos(N : byte);
+var
+	old : byte;
+begin
+	old := pos[0];
+	pos[0] := pos[0] + N;
+	if (pos[0] < old) then
+	begin
+		inc(pos[1]);
+		if (pos[1] = 0) then
+		begin
+			inc(pos[2]);
+			if (pos[2] = 0) then
+				inc(pos[3]);
+		end;
+	end;
+end;
+
+
+/**
+Belső: a req elejére a pos (4 byte).
+**/
+procedure putPos();
+begin
+	req[0] := pos[0];
+	req[1] := pos[1];
+	req[2] := pos[2];
+	req[3] := pos[3];
+end;
+
+
+/**
+Belső: egy lista lap lekérése a First sorszámú bejegyzéstől a page-be.
+**/
+function fetchPage(First : byte) : byte;
+var
+	i, res, t : byte;
+begin
+	req[0] := First;
+	res := mapStatus(TVCnet::Cmd(CMD_FLIST, #req, 1));
+	if (res = OK) then
+	begin
+		listTotal := TVCnet::Reply[0];
+		FreeBytes[0] := TVCnet::Reply[1];
+		FreeBytes[1] := TVCnet::Reply[2];
+		FreeBytes[2] := TVCnet::Reply[3];
+		FreeBytes[3] := TVCnet::Reply[4];
+		// (A TRSE a kifejezésen belüli osztást rosszul fordíthatja: külön byte változóval.)
+		t := TVCnet::ReplyLen - 5;
+		pageCount := t / 17;
+		for i := 0 to TVCnet::ReplyLen do
+			page[i] := TVCnet::Reply[i];
+		pageIdx := 0;
+		listBase := First;
+	end;
+	fetchPage := res;
+end;
+
+
+// ---------------------------------------------------------------------
+// A tároló megkeresése
+// ---------------------------------------------------------------------
+
+/**
+Megkeresi a tárolót: a TVCnet válaszol-e, legalább 4-es-e a protokollja, és
+van-e fájltárolója. OK (a FileCount és a FreeBytes ki van töltve), vagy
+NO_CARD.
+**/
+function Detect() : byte;
+var
+	res : byte;
+begin
+	res := NO_CARD;
+	Present := 0;
+	if (TVCnet::Ping() = TVCnet::OK) then
+		if (TVCnet::Version >= 4) then
+			if (fetchPage(0) = OK) then
+			begin
+				res := OK;
+				Present := 1;
+				FileCount := listTotal;
+			end;
+	Detect := res;
+end;
+
+
+// ---------------------------------------------------------------------
+// Könyvtár (csak a gyökér van)
+// ---------------------------------------------------------------------
+
+/**
+Az aktuális könyvtár: mindig "/". A Buf-ba kerül 0-val lezárva.
+**/
+function Pwd(Buf : pointer) : byte;
+begin
+	Buf[0] := 47;
+	Buf[1] := 0;
+	Pwd := OK;
+end;
+
+
+/**
+Könyvtárváltás: csak a "/" (és a "." vagy üres név) jó, különben 8Dh, mint a
+NanoSD-nél (nincs ilyen könyvtár).
+**/
+function ChDir(Path : pointer) : byte;
+var
+	res : byte;
+begin
+	res := $8D;
+	if (Path[0] = 0) then
+		res := OK;
+	if ((Path[0] = 47) and (Path[1] = 0)) then
+		res := OK;
+	if ((Path[0] = 46) and (Path[1] = 0)) then
+		res := OK;
+	ChDir := res;
+end;
+
+
+/**
+A következő bejegyzés az Entry-be. OK, END_OF_LIST vagy hibakód.
+**/
+function ListNext() : byte;
+var
+	i, res, next : byte;
+	p : pointer;
+begin
+	res := END_OF_LIST;
+	if (listOn = 1) then
+	begin
+		// Elfogyott a lap, de van még: a következő lap. (Az összeg külön
+		// változóban, mert a TRSE a byte összehasonlítás bal oldalán álló
+		// összeadást rosszul fordítja.)
+		next := listBase + pageCount;
+		if (pageIdx >= pageCount) then
+			if (next < listTotal) then
+				res := fetchPage(next);
+		if (pageIdx < pageCount) then
+		begin
+			p := #page;
+			p := p + 5;
+			p := p + pageIdx * 17;
+			for i := 0 to 17 do
+				Entry[i] := p[i];
+			inc(pageIdx);
+			res := OK;
+		end
+		else
+		if (res = OK) then
+			res := END_OF_LIST;
+	end;
+	if (res <> OK) then
+		listOn := 0;
+	ListNext := res;
+end;
+
+
+/**
+Az első bejegyzés az Entry-be. OK, END_OF_LIST (üres tároló) vagy hibakód.
+A NanoSD-vel ellentétben a lista közben más hívás is mehet.
+**/
+function ListFirst() : byte;
+var
+	res : byte;
+begin
+	listOn := 0;
+	res := fetchPage(0);
+	if (res = OK) then
+	begin
+		listOn := 1;
+		res := ListNext();
+	end;
+	ListFirst := res;
+end;
+
+
+/**
+A lista félbehagyása (a TVCnet-nek nem kell szólni).
+**/
+procedure ListStop();
+begin
+	listOn := 0;
+end;
+
+
+// ---------------------------------------------------------------------
+// Olvasás
+// ---------------------------------------------------------------------
+
+/**
+Fájl megnyitása olvasásra: a FileSize-ba a teljes méret kerül. OK,
+ST_FILE_NOT_FOUND vagy más hibakód.
+**/
+function OpenRead(Path : pointer) : byte;
+var
+	res, i : byte;
+begin
+	res := ST_PARAM;
+	if (takeName(Path) <> 0) then
+	begin
+		// Egy 0 hosszú olvasás csak a méretet adja.
+		pos[0] := 0;
+		pos[1] := 0;
+		pos[2] := 0;
+		pos[3] := 0;
+		putPos();
+		req[4] := 1;
+		for i := 0 to nameLen do
+			req[5 + i] := nameBuf[i];
+		res := mapStatus(TVCnet::Cmd(CMD_FREAD, #req, 5 + nameLen));
+		if ((res = OK) and (TVCnet::ReplyLen >= 4)) then
+		begin
+			FileSize[0] := TVCnet::Reply[0];
+			FileSize[1] := TVCnet::Reply[1];
+			FileSize[2] := TVCnet::Reply[2];
+			FileSize[3] := TVCnet::Reply[3];
+		end;
+	end;
+	OpenRead := res;
+end;
+
+
+/**
+A nyitott fájl következő darabja (legfeljebb READ_MAX byte) a Buf-ba. A
+beolvasott byte-ok számát adja; 0: vége a fájlnak, vagy hiba.
+**/
+function ReadChunk(Buf : pointer) : byte;
+var
+	n, i : byte;
+	p : pointer;
+begin
+	n := 0;
+	if (nameLen <> 0) then
+	begin
+		putPos();
+		req[4] := READ_MAX;
+		for i := 0 to nameLen do
+			req[5 + i] := nameBuf[i];
+		st := TVCnet::Cmd(CMD_FREAD, #req, 5 + nameLen);
+		if ((st = TVCnet::OK) and (TVCnet::ReplyLen > 4)) then
+		begin
+			n := TVCnet::ReplyLen - 4;
+			p := TVCnet::Reply;
+			p := p + 4;
+			for i := 0 to n do
+				Buf[i] := p[i];
+			addPos(n);
+		end;
+	end;
+	ReadChunk := n;
+end;
+
+
+/**
+Az olvasás vége (a TVCnet-en nincs nyitott fájl, csak a unit felejt).
+**/
+function CloseRead() : byte;
+begin
+	nameLen := 0;
+	CloseRead := OK;
+end;
+
+
+// ---------------------------------------------------------------------
+// Írás
+// ---------------------------------------------------------------------
+
+/**
+Legfeljebb WRITE_MAX byte írása a Create()-tel nyitott fájl végére. OK vagy
+hibakód (ST_FULL: betelt a tároló).
+**/
+function Write(Buf : pointer; Len : byte) : byte;
+var
+	i, res : byte;
+begin
+	res := ST_PARAM;
+	if (nameLen <> 0) then
+	begin
+		if (Len > WRITE_MAX) then
+			Len := WRITE_MAX;
+		putPos();
+		req[4] := nameLen;
+		for i := 0 to nameLen do
+			req[5 + i] := nameBuf[i];
+		// (A TRSE for ciklusa egyszer mindenképp lefut, 0-nál 256-szor: ezért a feltétel.)
+		if (Len <> 0) then
+			for i := 0 to Len do
+				req[5 + nameLen + i] := Buf[i];
+		res := mapStatus(TVCnet::Cmd(CMD_FWRITE, #req, 5 + nameLen + Len));
+		if (res = OK) then
+			addPos(Len);
+	end;
+	Write := res;
+end;
+
+
+/**
+Fájl létrehozása írásra (egy létezőt felülír). Az FType csak a NanoSD unittal
+egyező hívás miatt van itt, a tároló a byte-okat mindig úgy írja, ahogy
+jönnek. Egy Write() nélküli CloseWrite() üres fájlt hagy.
+**/
+function Create(Path : pointer; FType : byte) : byte;
+var
+	res : byte;
+begin
+	res := ST_PARAM;
+	if (takeName(Path) <> 0) then
+	begin
+		pos[0] := 0;
+		pos[1] := 0;
+		pos[2] := 0;
+		pos[3] := 0;
+		// Üres írás: a fájl létrejön (vagy kiürül), és a név is ellenőrizve van.
+		res := Write(#req, 0);
+		// Hibánál nincs nyitott fájl.
+		if (res <> OK) then
+			nameLen := 0;
+	end;
+	Create := res;
+end;
+
+
+/**
+Az írás vége.
+**/
+function CloseWrite() : byte;
+begin
+	nameLen := 0;
+	CloseWrite := OK;
+end;
+
+
+// ---------------------------------------------------------------------
+// Törlés
+// ---------------------------------------------------------------------
+
+/**
+Fájl törlése. OK, ST_FILE_NOT_FOUND vagy más hibakód.
+**/
+function Delete(Path : pointer) : byte;
+var
+	res : byte;
+begin
+	res := ST_PARAM;
+	if (takeName(Path) <> 0) then
+		res := mapStatus(TVCnet::Cmd(CMD_FDEL, #nameBuf, nameLen));
+	nameLen := 0;
+	Delete := res;
+end;
+
+end.

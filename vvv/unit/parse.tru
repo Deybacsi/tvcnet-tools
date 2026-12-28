@@ -1,0 +1,1357 @@
+/*
+  Parse: a 8TML 1 értelmezése (spec/8tml-1.md a c64-vvv projektben)
+  =================================================================
+
+  A nyers oldal a pool tetején van (Pool::RawStart..RawEnd). Használat:
+
+      Style::StartPage(); a site.8ss és az oldal stíluslapja: Style::Apply();
+      Parse::Header();    a fejléc: Title, StyleUrl, stíluskulcsok
+      Style::Apply();     a fejléc stílusa
+      Parse::Body();      a sorok a poolba kerülnek
+
+  Ha az oldalnak saját stíluslapja van (StyleUrl), azt a Header() után kell
+  letölteni és alkalmazni, a fejléc munkaterületét közben a SaveWork() és a
+  LoadWork() őrzi meg.
+
+  Egy blokk (pl. bekezdés) több forrássorból állhat. Az összefűzött szövege a
+  helyén, a nyers oldalban épül (bStart..bEnd): sosem hosszabb, mint amennyit
+  már elolvastunk. Az űrlapokat a VVV még nem ismeri, ismeretlen blokként
+  kihagyja, és a HasForm jelzi.
+
+  A Referencia: tools/tml/parser.py és render.py ugyanott.
+  Előtte: @use "pool", "focus", "layout", "style"
+*/
+Unit Parse;
+
+var
+	const NONE : byte = 255;
+	const BREAK_MARK : byte = 21;    // sortörés az összefűzött szövegben
+	const K_NONE : byte = 0;
+	const K_PARA : byte = 1;
+	const K_H1 : byte = 2;
+	const K_ITEM : byte = 5;
+	const K_QUOTE : byte = 6;
+	const MAX_NUMBER : byte = 36;
+	const CH_RULE : byte = 19;     // elválasztó vonal és felsoroláspont a Font6-ban
+	const CH_BULLET : byte = 20;
+
+	line : array[256] of byte at $7D00;
+	lineLen : byte = 0;            // a sor hossza
+	stLen : byte = 0;              // a sor végi szóközök nélkül
+	pos : integer = 0;
+	lineStart : integer = 0;
+	src : pointer;
+	dp : pointer;
+
+	// 1: a VVV saját oldala, benne a TVC ékezetes betűi (80h-88h, 90h-98h) is jók
+	Local : byte = 0;
+	Is8tml : byte = 0;
+	HasForm : byte = 0;
+	Title : array[64] of byte;
+	StyleUrl : array[128] of byte;
+	hc : array[16] of byte;
+	hf : array[16] of byte;
+
+	bKind : byte = 0;
+	bStart : integer = 0;
+	bEnd : integer = 0;
+	afterBreak : byte = 0;
+	pageUpper : byte = 0;
+	inPre : byte = 0;
+	skipping : byte = 0;
+	gap : byte = 0;
+	// a legutóbbi számozott elem száma számjegyekkel; hasNumber: folytatódik
+	number : array[40] of byte;
+	numLen : byte = 0;
+	hasNumber : byte = 0;
+
+	// a jelölés állapota
+	ipos : integer = 0;
+	iend : integer = 0;
+	istart : integer = 0;
+	ip : pointer;
+	role : byte = 0;
+	iColor : byte = 255;
+	iB : byte = 0;
+	iI : byte = 0;
+	iRev : byte = 0;
+	starEm : byte = 0;
+	starStrong : byte = 0;
+	inLink : byte = 0;
+	afterLink : integer = 0;
+	sEnd : integer = 0;
+	sStart : integer = 0;
+	sColor : byte = 0;
+	sB : byte = 0;
+	sI : byte = 0;
+	sRev : byte = 0;
+	sEm : byte = 0;
+	sStrong : byte = 0;
+
+	faFrom : integer = 0;
+	faMax : byte = 0;
+	faChar : byte = 0;
+	cpFrom : integer = 0;
+	cpTo : integer = 0;
+	cpLen : byte = 0;
+
+	sHeaderKeys : string = "8tml title style";
+	sTags : string = "b i rev br center";
+	sEntities : string = "lt gt amp quot nbsp";
+	entityChar : array[5] of byte = (60, 62, 38, 34, 1);
+	sCenter : string = "<center>";
+	sForm : string = "form";
+
+
+// ---------------------------------------------------------------------
+// Sorok
+// ---------------------------------------------------------------------
+
+/**
+A következő forrássor a line-ba: CR LF és magányos CR is sorvég, a tabulátor
+szóköz, a nem ASCII byte '?'. 0: nincs több sor. 255 karakter fölött levágja.
+**/
+function readLine() : byte;
+var
+	r : byte;
+begin
+	lineStart := pos;
+	r := 0;
+	if (pos < Pool::RawEnd) then
+	begin
+		r := 1;
+		asm("
+		ld hl,[Parse_pos]       ;keep
+		ld de,$7D00             ;keep
+		ld bc,[Pool_RawEnd]     ;keep
+pa_rl:
+		ld a,l                  ;keep
+		cp c
+		jr nz,pa_rl_go
+		ld a,h                  ;keep
+		cp b
+		jr z,pa_rl_end
+pa_rl_go:
+		ld a,(hl)               ;keep
+		inc hl
+		cp $20
+		jr c,pa_rl_ctrl
+		cp $7F
+		jr nc,pa_rl_bad
+pa_rl_put:
+		inc e
+		jr z,pa_rl_long
+		dec e
+		ld (de),a               ;keep
+		inc e
+		jr pa_rl
+pa_rl_long:
+		dec e
+		jr pa_rl
+pa_rl_ctrl:
+		cp $0A
+		jr z,pa_rl_end
+		cp $0D
+		jr z,pa_rl_cr
+		cp $09
+		jr nz,pa_rl_bad
+		ld a,$20                ;keep
+		jr pa_rl_put
+pa_rl_bad:
+		; a saját oldal ékezetes betűi: 80h-88h -> 1-9, 90h-98h -> 10-18
+		ld b,a                  ;keep
+		ld a,[Parse_Local]      ;keep
+		or a
+		ld a,b                  ;keep
+		ld b,$C0                ;keep; a RawEnd (C000h) felső byte-ja vissza
+		jr z,pa_rl_quest
+		sub $7F
+		jr c,pa_rl_quest
+		cp 10
+		jr c,pa_rl_put
+		sub 7
+		cp 19
+		jr c,pa_rl_put
+pa_rl_quest:
+		ld a,$3F                ;keep
+		jr pa_rl_put
+pa_rl_cr:
+		; CR LF egy sorvég
+		ld a,l                  ;keep
+		cp c
+		jr nz,pa_rl_lf
+		ld a,h                  ;keep
+		cp b
+		jr z,pa_rl_end
+pa_rl_lf:
+		ld a,(hl)               ;keep
+		cp $0A
+		jr nz,pa_rl_end
+		inc hl
+pa_rl_end:
+		ld [Parse_pos],hl       ;keep
+		xor a
+		ld (de),a               ;keep
+		ld a,e                  ;keep
+		ld [Parse_lineLen],a    ;keep
+		; a sor végi szóközök nélkül
+		or a
+		jr z,pa_rl_st
+pa_rl_trim:
+		dec e
+		ld a,(de)               ;keep
+		cp $20
+		jr nz,pa_rl_trimmed
+		ld a,e                  ;keep
+		or a
+		jr nz,pa_rl_trim
+		jr pa_rl_st
+pa_rl_trimmed:
+		inc e
+pa_rl_st:
+		ld a,e                  ;keep
+		ld [Parse_stLen],a      ;keep
+		");
+	end;
+	readLine := r;
+end;
+
+
+/**
+Az első nem szóköz karakter helye a sorban.
+**/
+function firstChar() : byte;
+var
+	i : byte;
+begin
+	i := 0;
+	while (line[i] = 32) do
+		inc(i);
+	firstChar := i;
+end;
+
+
+/**
+A sor az I. karaktertől három C karakterrel kezdődik-e.
+**/
+function three(I, C : byte) : byte;
+var
+	r : byte;
+begin
+	r := 0;
+	if (line[I] = C) then
+		if (line[I + 1] = C) then
+			if (line[I + 2] = C) then
+				r := 1;
+	three := r;
+end;
+
+
+// ---------------------------------------------------------------------
+// Fejléc
+// ---------------------------------------------------------------------
+
+/**
+A sor I. karakterétől az érték a dp pufferbe, legfeljebb N byte.
+**/
+procedure copyValue(I, N : byte);
+var
+	j : byte;
+begin
+	while (line[I] = 32) do
+		inc(I);
+	j := 0;
+	while ((I < stLen) and (j < N)) do
+	begin
+		dp[j] := line[I];
+		inc(I);
+		inc(j);
+	end;
+	dp[j] := 0;
+end;
+
+
+/**
+Az oldal fejléce. Is8tml: 0, ha nem 8TML oldal (sima szövegként jelenik meg).
+A stíluskulcsok a Style munkaterületére kerülnek.
+**/
+procedure Header();
+var
+	i, k, first, n, state : byte;
+begin
+	pos := Pool::RawStart;
+	Title[0] := 0;
+	StyleUrl[0] := 0;
+	Style::ClearWork();
+	// state: 0 nem 8TML, 1 kész, 2 a fejlécben
+	state := 0;
+	if (readLine() = 1) then
+		if (stLen = 3) then
+			if (three(0, 45) = 1) then
+				state := 2;
+	first := 1;
+	while (state = 2) do
+	begin
+		if (readLine() = 0) then
+			state := 1
+		else
+		begin
+			line[stLen] := 0;
+			i := firstChar();
+			n := stLen - i;
+			if (n = 3) then
+				if (three(i, 45) = 1) then
+					state := 1;
+			if ((state = 2) and (n <> 0)) then
+				if (line[i] <> 35) then
+				begin
+					Style::Line := #line;
+					i := Style::NextWord(0);
+					k := Style::FindWord(#sHeaderKeys);
+					i := Style::AfterColon(i);
+					if (i <> 0) then
+					begin
+						if ((first = 1) and (k <> 0)) then
+							state := 0;
+						first := 0;
+						if (k = 1) then
+						begin
+							dp := #Title;
+							copyValue(i, 63);
+						end;
+						if (k = 2) then
+						begin
+							dp := #StyleUrl;
+							copyValue(i, 127);
+						end;
+						if (k = NONE) then
+							Style::ApplyLine();
+					end;
+				end;
+		end;
+	end;
+	Is8tml := state;
+	if (state = 0) then
+	begin
+		pos := Pool::RawStart;
+		Style::ClearWork();
+	end;
+end;
+
+
+procedure SaveWork();
+var
+	i : byte;
+begin
+	for i := 0 to 16 do
+	begin
+		hc[i] := Style::wc[i];
+		hf[i] := Style::wf[i];
+	end;
+end;
+
+
+procedure LoadWork();
+var
+	i : byte;
+begin
+	for i := 0 to 16 do
+	begin
+		Style::wc[i] := hc[i];
+		Style::wf[i] := hf[i];
+	end;
+end;
+
+
+// ---------------------------------------------------------------------
+// Jelölés a blokkon belül
+// ---------------------------------------------------------------------
+
+/**
+A szerepből és az inline állapotból a következő karakterek színe, inverze és
+nagybetűsítése.
+**/
+procedure setLook();
+var
+	r, c, f, g : byte;
+begin
+	r := role;
+	if (inLink = 1) then
+		r := Style::LINK;
+	Layout::Color := Style::RoleColor(r);
+	f := Style::Flags[r];
+	if (iI = 1) then
+	begin
+		c := Style::Colors[Style::EM];
+		if (c <> NONE) then
+			Layout::Color := c;
+		g := Style::Flags[Style::EM];
+		f := f | g;
+	end;
+	if (iB = 1) then
+	begin
+		c := Style::Colors[Style::STRONG];
+		if (c <> NONE) then
+			Layout::Color := c;
+		g := Style::Flags[Style::STRONG];
+		f := f | g;
+	end;
+	if (iColor <> NONE) then
+		Layout::Color := iColor;
+	Layout::Rev := 0;
+	if ((f & 1) <> 0) then
+		Layout::Rev := 128;
+	if (iRev = 1) then
+		Layout::Rev := 128;
+	Layout::Upper := pageUpper;
+	if ((f & 4) <> 0) then
+		Layout::Upper := 1;
+end;
+
+
+procedure resetMarkup();
+begin
+	iColor := NONE;
+	iB := 0;
+	iI := 0;
+	iRev := 0;
+	starEm := 0;
+	starStrong := 0;
+	setLook();
+end;
+
+
+/**
+A faChar karakter helye a From címtől számítva (0-tól), legfeljebb Max
+karakteren és az iend-en belül; NONE: nincs meg.
+**/
+function findAhead(faFrom : global integer; faChar : global byte; faMax : global byte) : byte;
+begin
+	asm("
+	ld hl,[Parse_iend]      ;keep
+	ld de,[Parse_faFrom]    ;keep
+	or a
+	sbc hl,de
+	jr c,pa_fa_none
+	jr z,pa_fa_none
+	; BC = min(iend - from, max)
+	ld a,[Parse_faMax]      ;keep
+	ld c,a                  ;keep
+	ld b,0                  ;keep
+	ld a,h                  ;keep
+	or a
+	jr nz,pa_fa_go
+	ld a,l                  ;keep
+	cp c
+	jr nc,pa_fa_go
+	ld c,l                  ;keep
+pa_fa_go:
+	ld h,d                  ;keep
+	ld l,e                  ;keep
+	ld a,[Parse_faChar]     ;keep
+	cpir
+	jr nz,pa_fa_none
+	or a
+	sbc hl,de
+	ld a,l                  ;keep
+	dec a
+	jr pa_fa_end
+pa_fa_none:
+	ld a,$FF                ;keep
+pa_fa_end:
+	");
+end;
+
+
+function isPunct(C : byte) : byte;
+var
+	r : byte;
+begin
+	r := 0;
+	if ((C >= 33) and (C <= 47)) then r := 1;
+	if ((C >= 58) and (C <= 64)) then r := 1;
+	if ((C >= 91) and (C <= 96)) then r := 1;
+	if ((C >= 123) and (C <= 126)) then r := 1;
+	isPunct := r;
+end;
+
+
+/**
+"&név;" vagy "&#szám;" az ipos-nál; a felhasznált byte-ok száma, 0: nem az.
+**/
+function entity() : byte;
+var
+	k, i, c, r, bad : byte;
+	v : integer;
+begin
+	r := 0;
+	k := findAhead(ipos + 1, 59, 9);
+	if ((k <> NONE) and (k <> 0)) then
+	begin
+		ip := ipos + 1;
+		if (ip[0] = 35) then
+		begin
+			v := 0;
+			bad := 0;
+			i := 1;
+			if (k = 1) then
+				bad := 1;
+			while (i < k) do
+			begin
+				c := ip[i];
+				if (c < 48) then bad := 1;
+				if (c > 57) then bad := 1;
+				if (v < 1000) then
+				begin
+					v := v * 10;
+					c := c - 48;
+					v := v + c;
+				end;
+				inc(i);
+			end;
+			if (bad = 0) then
+			begin
+				c := 63;
+				if (v < 127) then
+					if (v > 31) then
+						c := lo(v);
+				Layout::PutChar(c);
+				r := k + 2;
+			end;
+		end
+		else
+		begin
+			Style::SetWord(ip, k);
+			i := Style::FindWord(#sEntities);
+			if (i <> NONE) then
+			begin
+				if (i = 4) then
+					Layout::PutNbsp()
+				else
+				begin
+					c := entityChar[i];
+					Layout::PutChar(c);
+				end;
+				r := k + 2;
+			end;
+		end;
+	end;
+	entity := r;
+end;
+
+
+/**
+"<név>" az ipos-nál; a felhasznált byte-ok száma, 0: nem jelölés.
+**/
+function tag() : byte;
+var
+	k, n, c, closing, t, r : byte;
+begin
+	r := 0;
+	k := findAhead(ipos + 1, 62, 13);
+	if ((k <> NONE) and (k <> 0)) then
+	begin
+		ip := ipos + 1;
+		closing := 0;
+		n := k;
+		if (ip[0] = 47) then
+		begin
+			closing := 1;
+			ip := ip + 1;
+			dec(n);
+		end;
+		Style::SetWord(ip, n);
+		c := NONE;
+		t := NONE;
+		if (n <> 0) then
+		begin
+			c := Style::ColorOf();
+			if (c = NONE) then
+				t := Style::FindWord(#sTags);
+		end;
+		if (closing = 1) then
+		begin
+			// </>, </szín>, </b>, </i>, </rev> mindent visszaállít
+			if ((n = 0) or (c <> NONE)) then
+				t := 0;
+			if (t <= 2) then
+			begin
+				resetMarkup();
+				r := k + 2;
+			end;
+			if (t = 4) then
+				r := k + 2;
+		end
+		else
+		begin
+			if (c <> NONE) then
+			begin
+				iColor := c;
+				t := 4;
+			end;
+			if (t = 0) then iB := 1;
+			if (t = 1) then iI := 1;
+			if (t = 2) then iRev := 1;
+			if (t = 3) then Layout::NewLine();
+			if (t <> NONE) then
+			begin
+				setLook();
+				r := k + 2;
+			end;
+		end;
+	end;
+	tag := r;
+end;
+
+
+/**
+"[szöveg](cím)" az ipos-nál: a cím a poolba kerül, az ipos a szöveg elejére.
+1: link volt.
+**/
+function link() : byte;
+var
+	k, u, n, f, r : byte;
+	a, urlPos : integer;
+begin
+	r := 0;
+	k := findAhead(ipos + 1, 93, 81);
+	if (k <> NONE) then
+	begin
+		urlPos := ipos + k;
+		urlPos := urlPos + 2;
+		ip := urlPos;
+		u := NONE;
+		if (urlPos < iend) then
+			if (ip[0] = 40) then
+			begin
+				urlPos := urlPos + 1;
+				u := findAhead(urlPos, 41, 251);
+			end;
+		if (u <> NONE) then
+		begin
+			r := 1;
+			sEnd := iend;
+			sStart := istart;
+			afterLink := urlPos + u;
+			afterLink := afterLink + 1;
+			// a cím a szélső szóközök nélkül
+			n := u;
+			ip := urlPos;
+			while ((n <> 0) and (ip[0] = 32)) do
+			begin
+				ip := ip + 1;
+				dec(n);
+			end;
+			while ((n <> 0) and (ip[n - 1] = 32)) do
+				dec(n);
+			f := 0;
+			a := Pool::AddData(n + 1);
+			if (a <> 0) then
+			begin
+				dp := a;
+				u := 0;
+				while (u < n) do
+				begin
+					dp[u] := ip[u];
+					inc(u);
+				end;
+				dp[n] := 0;
+				f := Focus::Add(a);
+				// betelt tábla: a szöveg linkszínű, de nem választható
+				inc(f);
+			end;
+			if (k = 0) then
+			begin
+				// üres szöveg helyett a cím látszik
+				ipos := ip;
+				iend := ipos + n;
+			end
+			else
+			begin
+				ipos := ipos + 1;
+				iend := ipos + k;
+			end;
+			istart := ipos;
+			sColor := iColor;
+			sB := iB;
+			sI := iI;
+			sRev := iRev;
+			sEm := starEm;
+			sStrong := starStrong;
+			inLink := 1;
+			Layout::Link := f;
+			if (f <> 0) then
+				Layout::hasLink := 1;
+			resetMarkup();
+		end;
+	end;
+	link := r;
+end;
+
+
+procedure endLink();
+begin
+	inLink := 0;
+	Layout::Link := 0;
+	iColor := sColor;
+	iB := sB;
+	iI := sI;
+	iRev := sRev;
+	starEm := sEm;
+	starStrong := sStrong;
+	iend := sEnd;
+	istart := sStart;
+	ipos := afterLink;
+	setLook();
+end;
+
+
+/**
+Csillag az ipos-nál (kiemelés); a felhasznált byte-ok száma.
+**/
+function star() : byte;
+var
+	n, prev, nxt, on : byte;
+	a : integer;
+begin
+	ip := ipos;
+	n := 1;
+	prev := 32;
+	nxt := 32;
+	a := ipos + 1;
+	if (a < iend) then
+		if (ip[1] = 42) then
+			n := 2;
+	a := ipos + n;
+	if (a < iend) then
+		nxt := ip[n];
+	if (ipos > istart) then
+	begin
+		ip := ip - 1;
+		prev := ip[0];
+	end;
+	on := starEm;
+	if (n = 2) then
+		on := starStrong;
+	if ((on = 1) and (prev > 32)) then
+		resetMarkup()
+	else
+	if ((on = 0) and (nxt > 32)) then
+	begin
+		if (n = 2) then
+		begin
+			starStrong := 1;
+			iB := 1;
+		end
+		else
+		begin
+			starEm := 1;
+			iI := 1;
+		end;
+		setLook();
+	end
+	else
+	begin
+		n := 1;
+		Layout::PutChar(42);
+	end;
+	star := n;
+end;
+
+
+/**
+A First..Last szöveg a jelölésekkel a tördelőbe, az R szerep stílusával.
+**/
+procedure markup(First, Last : integer; R : byte);
+var
+	c, n, more : byte;
+begin
+	role := R;
+	inLink := 0;
+	Layout::Link := 0;
+	ipos := First;
+	istart := First;
+	iend := Last;
+	resetMarkup();
+	more := 1;
+	while (more = 1) do
+	begin
+		// A sorok a már feldolgozott szövegre ráíródhatnak; a megelőző byte-ot
+		// (a csillagnak kell) a Pool::Reserve() még meghagyja.
+		Pool::Limit := ipos;
+		Layout::TextPos := ipos;
+		Layout::TextEnd := iend;
+		Layout::PutText();
+		ipos := Layout::TextPos;
+		if (ipos >= iend) then
+		begin
+			if (inLink = 1) then
+				endLink()
+			else
+				more := 0;
+		end
+		else
+		begin
+			ip := ipos;
+			c := ip[0];
+			n := 1;
+			if (c = BREAK_MARK) then
+				Layout::NewLine();
+			if (c = 92) then
+			begin
+				faFrom := ipos + 1;
+				if (faFrom < iend) then
+				begin
+					c := ip[1];
+					if (isPunct(c) = 1) then
+					begin
+						Layout::PutChar(c);
+						n := 2;
+					end;
+				end;
+				if (n = 1) then
+					Layout::PutChar(92);
+				c := 0;
+			end;
+			if (c = 38) then
+			begin
+				n := entity();
+				if (n = 0) then
+				begin
+					Layout::PutChar(38);
+					n := 1;
+				end;
+			end;
+			if (c = 60) then
+			begin
+				n := tag();
+				if (n = 0) then
+				begin
+					Layout::PutChar(60);
+					n := 1;
+				end;
+			end;
+			if (c = 42) then
+				n := star();
+			if (c = 91) then
+			begin
+				if (inLink = 1) then
+					Layout::PutChar(91)
+				else
+				if (link() = 1) then
+					n := 0
+				else
+					Layout::PutChar(91);
+			end;
+			ipos := ipos + n;
+		end;
+		if (Pool::Full = 1) then
+			more := 0;
+	end;
+	Layout::Link := 0;
+end;
+
+
+// ---------------------------------------------------------------------
+// Blokkok
+// ---------------------------------------------------------------------
+
+procedure putGap();
+begin
+	if (gap = 1) then
+		if (Pool::RowCount <> 0) then
+			Layout::EmptyRow();
+	gap := 0;
+end;
+
+
+/**
+cpLen byte másolása.
+**/
+procedure copyBytes(cpFrom : global integer; cpTo : global integer; cpLen : global byte);
+begin
+	if (cpLen <> 0) then
+	begin
+		asm("
+		ld hl,[Parse_cpFrom]    ;keep
+		ld de,[Parse_cpTo]      ;keep
+		ld a,[Parse_cpLen]      ;keep
+		ld c,a                  ;keep
+		ld b,0                  ;keep
+		ldir
+		");
+	end;
+end;
+
+
+/**
+A sor az I. karaktertől a blokk szövegéhez: szóközzel elválasztva, kivéve
+egy sortörés után. A sor végi páratlan '\\' sortörés.
+**/
+procedure append(I : byte);
+var
+	n, t, hard : byte;
+	a : integer;
+begin
+	n := stLen;
+	hard := 0;
+	while (n > I) do
+	begin
+		if (line[n - 1] <> 92) then break;
+		dec(n);
+		hard := hard ^ 1;
+	end;
+	n := stLen;
+	if (hard = 1) then
+		dec(n);
+	if (n < I) then
+		n := I;
+	if (afterBreak = 0) then
+	begin
+		src := bEnd;
+		src[0] := 32;
+		bEnd := bEnd + 1;
+	end;
+	t := n - I;
+	a := #line;
+	a := a + I;
+	copyBytes(a, bEnd, t);
+	bEnd := bEnd + t;
+	afterBreak := hard;
+	if (hard = 1) then
+	begin
+		src := bEnd;
+		src[0] := BREAK_MARK;
+		bEnd := bEnd + 1;
+	end
+	else
+	if (t >= 4) then
+	begin
+		src := bEnd - 4;
+		if (src[0] = 60) then
+			if (src[3] = 62) then
+				if (Style::Lower(src[1]) = 98) then
+					if (Style::Lower(src[2]) = 114) then
+						afterBreak := 1;
+	end;
+end;
+
+
+procedure startText(Kind, I : byte);
+begin
+	putGap();
+	bKind := Kind;
+	bStart := lineStart;
+	bEnd := lineStart;
+	afterBreak := 1;
+	append(I);
+end;
+
+
+/**
+Az összegyűlt blokk kiírása.
+**/
+procedure finishBlock();
+var
+	r, ind, ctr, i, c, d : byte;
+	a : integer;
+begin
+	if (bKind <> K_NONE) then
+	begin
+		r := Style::TEXT;
+		ind := 0;
+		if ((bKind >= K_H1) and (bKind < K_ITEM)) then
+			r := bKind - 1;
+		if (bKind = K_QUOTE) then
+		begin
+			r := Style::QUOTE;
+			ind := 2;
+		end;
+		if (bKind = K_ITEM) then
+			ind := Layout::MarkerLen + 1;
+		ctr := 0;
+		c := Style::Flags[r];
+		if ((c & Style::F_CENTER) <> 0) then
+			ctr := 1;
+		// <center> a blokk elején
+		a := bStart;
+		src := bStart;
+		i := 0;
+		if (bEnd - bStart >= 8) then
+			while (i < 8) do
+			begin
+				c := src[i];
+				c := Style::Lower(c);
+				d := sCenter[i];
+				if (c <> d) then break;
+				inc(i);
+			end;
+		if (i = 8) then
+		begin
+			ctr := 1;
+			a := bStart + 8;
+			src := a;
+			while ((a < bEnd) and (src[0] = 32)) do
+			begin
+				a := a + 1;
+				src := a;
+			end;
+		end;
+		i := Layout::MarkerLen;
+		Layout::Open(ind, ctr);
+		if (bKind = K_ITEM) then
+			Layout::MarkerLen := i;
+		Layout::MarkerColor := Style::RoleColor(Style::TEXT);
+		Pool::Limit := bStart;
+		markup(a, bEnd, r);
+		Layout::Close();
+		Layout::MarkerLen := 0;
+		bKind := K_NONE;
+	end;
+end;
+
+
+/**
+Előre formázott vagy sima szöveg egy sora, az R szerep stílusával. Az
+elválasztó vonal sosem inverz.
+**/
+procedure rawLine(R : byte; I, N : byte);
+var
+	f : byte;
+	a : integer;
+begin
+	Pool::Limit := lineStart;
+	Layout::Color := Style::RoleColor(R);
+	Layout::Link := 0;
+	f := Style::Flags[R];
+	Layout::Rev := 0;
+	if ((f & 1) <> 0) then
+		if (R <> Style::RULE) then
+			Layout::Rev := 128;
+	Layout::Upper := pageUpper;
+	a := #line;
+	a := a + I;
+	Layout::RawRow(a, N);
+end;
+
+
+procedure ruleRow();
+var
+	i : byte;
+begin
+	putGap();
+	stLen := 40;
+	for i := 0 to 40 do
+		line[i] := CH_RULE;
+	rawLine(Style::RULE, 0, 40);
+end;
+
+
+/**
+A következő szám a listában: a number szöveg eggyel nő.
+**/
+procedure nextNumber();
+var
+	i, c, carry : byte;
+begin
+	i := numLen;
+	carry := 1;
+	while ((i > 0) and (carry = 1)) do
+	begin
+		dec(i);
+		c := number[i];
+		inc(c);
+		carry := 0;
+		if (c = 58) then
+		begin
+			c := 48;
+			carry := 1;
+		end;
+		number[i] := c;
+	end;
+	if (carry = 1) then
+	begin
+		// csupa 9-es volt: 999 -> 1000
+		i := numLen;
+		while (i > 0) do
+		begin
+			number[i] := 48;
+			dec(i);
+		end;
+		number[0] := 49;
+		inc(numLen);
+	end;
+end;
+
+
+/**
+Számozott elem-e a sor az I. karaktertől; ha igen, elkezdi, és 1-et ad.
+**/
+function numbered(I, Had : byte) : byte;
+var
+	n, r, c, j : byte;
+begin
+	r := 0;
+	n := I;
+	c := line[n];
+	while ((c >= 48) and (c <= 57)) do
+	begin
+		inc(n);
+		c := line[n];
+	end;
+	j := n - I;
+	if ((j <> 0) and (j < MAX_NUMBER)) then
+		if ((c = 46) and (line[n + 1] = 32)) then
+			r := 1;
+	if (r = 1) then
+	begin
+		finishBlock();
+		if (Had = 1) then
+			nextNumber()
+		else
+		begin
+			// a vezető nullák nélkül
+			j := n - 1;
+			while ((I < j) and (line[I] = 48)) do
+				inc(I);
+			numLen := 0;
+			while (I < n) do
+			begin
+				number[numLen] := line[I];
+				inc(numLen);
+				inc(I);
+			end;
+		end;
+		startText(K_ITEM, n + 2);
+		j := 0;
+		while (j < numLen) do
+		begin
+			Layout::Marker[j] := number[j];
+			inc(j);
+		end;
+		Layout::Marker[j] := 46;
+		inc(j);
+		Layout::MarkerLen := j;
+		hasNumber := 1;
+	end;
+	numbered := r;
+end;
+
+
+/**
+Bővítő blokk kezdete vagy vége (":::").
+**/
+procedure fence();
+begin
+	Style::Line := #line;
+	Style::Line := Style::Line + 3;
+	Style::NextWord(0);
+	if (Style::WordLen <> 0) then
+	begin
+		skipping := 1;
+		if (Style::FindWord(#sForm) = 0) then
+			HasForm := 1;
+	end;
+end;
+
+
+/**
+Szöveges sor: címsor, listaelem, idézet, elválasztó vagy bekezdés.
+**/
+procedure textLine();
+var
+	i, n, level, c, d, had, done : byte;
+begin
+	done := 0;
+	had := hasNumber;
+	hasNumber := 0;
+	i := firstChar();
+	c := line[i];
+	d := line[i + 1];
+	n := stLen - i;
+	if ((n = 3) and (c = 45)) then
+		if (three(i, 45) = 1) then
+		begin
+			finishBlock();
+			ruleRow();
+			done := 1;
+		end;
+	if ((done = 0) and (c = 35)) then
+	begin
+		level := 0;
+		n := i;
+		while (line[n] = 35) do
+		begin
+			inc(n);
+			if (level < 3) then
+				inc(level);
+		end;
+		if (line[n] = 32) then
+		begin
+			finishBlock();
+			level := level + 1;
+			startText(level, n + 1);
+			finishBlock();
+			done := 1;
+		end;
+	end;
+	if ((done = 0) and (d = 32)) then
+		if ((c = 42) or (c = 45)) then
+		begin
+			finishBlock();
+			startText(K_ITEM, i + 2);
+			Layout::Marker[0] := CH_BULLET;
+			Layout::MarkerLen := 1;
+			done := 1;
+		end;
+	if ((done = 0) and (c >= 48)) then
+		if (c <= 57) then
+			done := numbered(i, had);
+	if ((done = 0) and (c = 62)) then
+		if ((d = 32) or (d = 0)) then
+		begin
+			n := i + 1;
+			if (d = 32) then
+				inc(n);
+			if (bKind = K_QUOTE) then
+				append(n)
+			else
+			begin
+				finishBlock();
+				startText(K_QUOTE, n);
+			end;
+			done := 1;
+		end;
+	// egy listaelem folytatása legalább két szóközzel kezdődik
+	if ((done = 0) and (bKind = K_ITEM)) then
+		if (i >= 2) then
+		begin
+			hasNumber := had;
+			append(i);
+			done := 1;
+		end;
+	if (done = 0) then
+	begin
+		if (bKind = K_PARA) then
+			append(i)
+		else
+		begin
+			finishBlock();
+			startText(K_PARA, i);
+		end;
+	end;
+end;
+
+
+procedure bodyLine();
+var
+	fenceKind : byte;
+begin
+	fenceKind := 0;
+	if (three(0, 96) = 1) then
+		fenceKind := 1;
+	if (three(0, 58) = 1) then
+		fenceKind := 2;
+	if (inPre = 1) then
+	begin
+		if (fenceKind = 1) then
+			inPre := 0
+		else
+		begin
+			putGap();
+			rawLine(Style::PRE, 0, lineLen);
+		end;
+	end
+	else
+	if (skipping = 1) then
+	begin
+		if ((fenceKind = 2) and (stLen = 3)) then
+			skipping := 0;
+	end
+	else
+	begin
+		line[stLen] := 0;
+		if (fenceKind <> 0) then
+		begin
+			finishBlock();
+			hasNumber := 0;
+			if (fenceKind = 1) then
+				inPre := 1
+			else
+				fence();
+		end
+		else
+		if (stLen = 0) then
+		begin
+			finishBlock();
+			gap := 1;
+		end
+		else
+			textLine();
+	end;
+end;
+
+
+/**
+Sima szöveg egy sora: 40 karakterenként törve, jelölés nélkül.
+**/
+procedure plainLine();
+var
+	i, n, left : byte;
+begin
+	i := 0;
+	left := lineLen;
+	n := 1;
+	while (n = 1) do
+	begin
+		if (left > 40) then
+		begin
+			rawLine(Style::TEXT, i, 40);
+			i := i + 40;
+			left := left - 40;
+		end
+		else
+		begin
+			rawLine(Style::TEXT, i, left);
+			n := 0;
+		end;
+	end;
+end;
+
+
+/**
+Az oldal törzse a poolba. A Header() és a stílusok után.
+**/
+procedure Body();
+var
+	more : byte;
+begin
+	pageUpper := 1;
+	if (Style::Colors[Style::CASE_KEY] = 1) then
+		pageUpper := 0;
+	bKind := K_NONE;
+	inPre := 0;
+	skipping := 0;
+	gap := 0;
+	hasNumber := 0;
+	HasForm := 0;
+	Layout::MarkerLen := 0;
+	more := 1;
+	while (more = 1) do
+	begin
+		if (readLine() = 0) then
+			more := 0
+		else
+		begin
+			if (Is8tml = 0) then
+				plainLine()
+			else
+				bodyLine();
+			if (Pool::Full = 1) then
+				more := 0;
+		end;
+	end;
+	finishBlock();
+end;
+
+end.

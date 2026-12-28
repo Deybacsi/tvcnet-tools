@@ -1,0 +1,298 @@
+program Rajz;
+/*
+  A VVV rajzoló próbája: 40 oszlop, 4 szín, görgetés
+  ==================================================
+
+  Két 8TML példaoldalt mutat, a sorok előre tördelve vannak a programban
+  (tools/gen_page.py). Indításkor az oldal az U2 memóriába (8000h) kerül, mint
+  a kész böngészőben, tehát a rajzolónak lapoznia kell.
+
+  Billentyűk: fel/le nyíl: egy sor; szóköz: egy képernyővel lejjebb; T: az
+  oldal teteje; 1, 2: oldalváltás; M: sebességmérés; ESC: kilépés.
+*/
+@use "../unit/font6"
+@use "../unit/pool"
+@use "../unit/screen"
+@use "../unit/palette"
+@use "testpages"
+@use "../../examples/console"
+
+var
+	const PAGE : integer = $8000;
+	topAddr : integer = 0;
+	topRow : byte = 0;
+	pageRows : byte = 0;
+	maxTop : byte = 0;
+	mpSrc : integer = 0;
+	mpLen : integer = 0;
+	info : pointer;
+	rp : pointer;
+	sysPtr : pointer;
+	k : byte = 0;
+	quit : byte = 0;
+	oldBorder : byte = 0;
+	ticks : byte at $0B1D;         // az operációs rendszer képkocka-számlálója
+	t0 : byte = 0;
+	tDraw : byte = 0;
+	tScroll : byte = 0;
+	// "Kep: 000  gorgetes: 000 kepkocka", mint kész sor (n = 40)
+	result : array[45] of byte;
+	txDraw : string = ("10 teljes k", 11, "p");
+	txScroll : string = ("20 g", 14, "rget", 11, "s");
+
+
+/**
+A címen lévő sor utáni sor címe; 0, ha vége az oldalnak.
+**/
+function nextRow(Addr : integer) : integer;
+var
+	n : byte;
+	a : integer;
+begin
+	a := 0;
+	if (Addr <> 0) then
+	begin
+		rp := Addr;
+		n := rp[0];
+		rp := rp + n;
+		rp := rp + 1;
+		n := rp[0];
+		n := n + n;
+		rp := rp + n;
+		rp := rp + 2;
+		if (rp[0] <> 255) then
+			a := rp;
+	end;
+	nextRow := a;
+end;
+
+
+procedure drawPage();
+var
+	i : byte;
+	a : integer;
+begin
+	a := topAddr;
+	for i := 0 to Screen::ROWS do
+	begin
+		Screen::DrawRow(a, i);
+		a := nextRow(a);
+	end;
+end;
+
+
+procedure lineDown();
+var
+	i : byte;
+	a : integer;
+begin
+	if (topRow < maxTop) then
+	begin
+		topAddr := nextRow(topAddr);
+		inc(topRow);
+		a := topAddr;
+		for i := 0 to 23 do
+			a := nextRow(a);
+		Screen::ScrollUp();
+		Screen::DrawRow(a, 23);
+	end;
+end;
+
+
+procedure lineUp();
+var
+	n : byte;
+begin
+	if (topRow > 0) then
+	begin
+		rp := topAddr;
+		rp := rp - 1;
+		n := rp[0];
+		topAddr := topAddr - n;
+		dec(topRow);
+		Screen::ScrollDown();
+		Screen::DrawRow(topAddr, 0);
+	end;
+end;
+
+
+procedure goTop();
+begin
+	topAddr := PAGE;
+	topRow := 0;
+	drawPage();
+end;
+
+
+procedure pageDown();
+var
+	i : byte;
+begin
+	if (topRow < maxTop) then
+	begin
+		i := 0;
+		while ((i < 23) and (topRow < maxTop)) do
+		begin
+			topAddr := nextRow(topAddr);
+			inc(topRow);
+			inc(i);
+		end;
+		drawPage();
+	end;
+end;
+
+
+/**
+Az N. tesztoldal az U2-be, a színei, aztán kirajzolás.
+**/
+procedure openPage(N : byte);
+begin
+	if (N = 1) then
+	begin
+		mpSrc := #TestPages::page1;
+		mpLen := TestPages::SIZE1;
+		info := #TestPages::info1;
+	end
+	else
+	begin
+		mpSrc := #TestPages::page2;
+		mpLen := TestPages::SIZE2;
+		info := #TestPages::info2;
+	end;
+	asm("
+	ld hl,[mpSrc]           ;keep
+	ld de,$8000             ;keep
+	ld bc,[mpLen]           ;keep
+	ldir
+	");
+	pageRows := info[0];
+	maxTop := 0;
+	if (pageRows > 24) then
+		maxTop := pageRows - 24;
+	Screen::Clear();
+	asm("
+rj_choose:
+	");
+	// az oldal végén egy 0FFh lezáró áll, az már nem sor
+	Pool::RecEnd := PAGE + mpLen;
+	Pool::RecEnd := Pool::RecEnd - 1;
+	Palette::Choose(info[1], info[2]);
+	asm("
+rj_draw:
+	");
+	goTop();
+	asm("
+rj_ready:
+	");
+end;
+
+
+procedure putNumber(Col, N : byte);
+var
+	h, t : byte;
+begin
+	h := 0;
+	while (N >= 100) do
+	begin
+		N := N - 100;
+		inc(h);
+	end;
+	t := 0;
+	while (N >= 10) do
+	begin
+		N := N - 10;
+		inc(t);
+	end;
+	result[Col] := h + $30;
+	result[Col + 1] := t + $30;
+	result[Col + 2] := N + $30;
+end;
+
+
+/**
+Sebességmérés: 10 teljes kép és 20 görgetés képkockákban (1/50 s). Az
+eredmény az alsó sorba kerül.
+**/
+procedure measure();
+var
+	i, row : byte;
+begin
+	row := topRow;
+	goTop();
+	t0 := ticks;
+	for i := 0 to 10 do
+		drawPage();
+	tDraw := ticks - t0;
+	t0 := ticks;
+	for i := 0 to 20 do
+	begin
+		Screen::ScrollUp();
+		Screen::DrawRow(topAddr, 23);
+	end;
+	tScroll := ticks - t0;
+	result[0] := 40;
+	for i := 0 to 40 do
+		result[i + 1] := 160;
+	i := 0;
+	while (txDraw[i] <> 0) do
+	begin
+		result[i + 2] := txDraw[i] | 128;
+		inc(i);
+	end;
+	i := 0;
+	while (txScroll[i] <> 0) do
+	begin
+		result[i + 22] := txScroll[i] | 128;
+		inc(i);
+	end;
+	putNumber(17, tDraw);
+	putNumber(35, tScroll);
+	result[41] := 1;
+	result[42] := 0;
+	result[43] := 15;
+	result[44] := 45;
+	drawPage();
+	Screen::DrawRow(#result, 23);
+end;
+
+
+begin
+	sysPtr := $0B4F;
+	oldBorder := sysPtr[0];
+	sysPtr[0] := 0;
+	Screen::Init();
+	openPage(1);
+	while (quit = 0) do
+	begin
+		k := Console::GetKey();
+		if (k = $18) then
+			lineDown();
+		if (k = $05) then
+			lineUp();
+		if (k = $20) then
+			pageDown();
+		if (k = $74) then
+			goTop();
+		if (k = $31) then
+			openPage(1);
+		if (k = $32) then
+			openPage(2);
+		if (k = $6D) then
+			measure();
+		if (k = $1B) then
+			quit := 1;
+	end;
+	sysPtr := $0B4F;
+	sysPtr[0] := oldBorder;
+	asm("
+	xor a
+	out ($60),a
+	ld a,$50                ;keep
+	out ($61),a
+	ld a,$44                ;keep
+	out ($62),a
+	ld a,$41                ;keep
+	out ($63),a
+	");
+	Console::Cls();
+end.

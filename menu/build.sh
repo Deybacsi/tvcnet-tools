@@ -32,7 +32,7 @@ echo "post_optimize = 0" >>"$tmp/trse.ini"
 name=menu
 if [[ ${1:-} == test ]]; then
     name=menu_test
-    python3 -I -c 'import sys; s = open(sys.argv[1]).read(); open(sys.argv[2], "w").write(s.replace("testMode : byte = 0;", "testMode : byte = 1;", 1))' \
+    python3 -I -c 'import sys; s = open(sys.argv[1]).read(); open(sys.argv[2], "w").write(s.replace(chr(34) + "127.0.0.1" + chr(34) + ", 47", chr(34) + "127.0.0.1" + chr(34) + ", 58, " + chr(34) + "8085" + chr(34) + ", 47"))' \
         "$here/menu.ras" "$here/menu_test.ras"
 fi
 rm -f "$here/$name.bin" "$here/$name.cas"

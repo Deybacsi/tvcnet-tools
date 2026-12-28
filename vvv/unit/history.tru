@@ -1,0 +1,191 @@
+/*
+  History: a meglátogatott címek (vissza, előre)
+  ==============================================
+
+  Egy 1 KB-os pufferben a bejegyzések hézag nélkül követik egymást:
+      [sor alsó] [sor felső] [cím, 0-val lezárva]
+  A sor az oldalon az, ameddig le volt görgetve. Üres cím: a kezdőlap. Ha a
+  puffer betelik, a legrégebbi bejegyzések kiesnek.
+*/
+Unit History;
+
+var
+	const SIZE : integer = 1024;
+	// Az operációs rendszer szöveges képernyőmásolatának helyén (0100h-073Fh):
+	// amíg a VVV fut, a ROM nem ír ki szöveget, a kilépéskori CLS pedig törli.
+	buf : array[1024] of byte at $0100;
+	used : integer = 0;            // a foglalt byte-ok száma
+	cur : integer = 0;             // a mostani bejegyzés helye
+	p : pointer;
+	q : pointer;
+	mFrom : integer = 0;
+	mLen : integer = 0;
+
+
+/**
+Az At helyen lévő bejegyzés hossza.
+**/
+function entryLen(Where : integer) : integer;
+var
+	n : integer;
+begin
+	p := #buf;
+	p := p + Where;
+	p := p + 2;
+	n := 3;
+	while (p[0] <> 0) do
+	begin
+		p := p + 1;
+		n := n + 1;
+	end;
+	entryLen := n;
+end;
+
+
+/**
+Az Addr című oldal lesz a mostani; az utána lévők (előre) elvesznek.
+**/
+procedure Push(Addr : pointer);
+var
+	i : byte;
+	need, n, stop : integer;
+begin
+	if (used <> 0) then
+		used := cur + entryLen(cur);
+	need := 3;
+	i := 0;
+	while (Addr[i] <> 0) do
+	begin
+		need := need + 1;
+		inc(i);
+	end;
+	// hely kell: a legrégebbi bejegyzések kidobása
+	stop := used + need;
+	while (stop > SIZE) do
+	begin
+		n := entryLen(0);
+		mFrom := #buf;
+		mFrom := mFrom + n;
+		mLen := used - n;
+		if (mLen <> 0) then
+		begin
+			asm("
+			ld hl,[History_mFrom]   ;keep
+			ld de,History_buf       ;keep
+			ld bc,[History_mLen]    ;keep
+			ldir
+			");
+		end;
+		used := used - n;
+		stop := used + need;
+	end;
+	cur := used;
+	p := #buf;
+	p := p + cur;
+	p[0] := 0;
+	p := p + 1;
+	p[0] := 0;
+	p := p + 1;
+	i := 0;
+	while (Addr[i] <> 0) do
+	begin
+		p[0] := Addr[i];
+		p := p + 1;
+		inc(i);
+	end;
+	p[0] := 0;
+	used := used + need;
+end;
+
+
+/**
+A mostani oldal görgetési helyének megjegyzése.
+**/
+procedure SaveRow(Row : integer);
+begin
+	if (used <> 0) then
+	begin
+		p := #buf;
+		p := p + cur;
+		p[0] := lo(Row);
+		p := p + 1;
+		p[0] := hi(Row);
+	end;
+end;
+
+
+function Row() : integer;
+var
+	r : integer;
+begin
+	p := #buf;
+	p := p + cur;
+	r := p[1];
+	r := r * 256;
+	r := r + p[0];
+	Row := r;
+end;
+
+
+/**
+A mostani bejegyzés címe (mutató).
+**/
+function EntryUrl() : integer;
+var
+	a : integer;
+begin
+	a := #buf;
+	a := a + cur;
+	a := a + 2;
+	EntryUrl := a;
+end;
+
+
+/**
+Az előző oldalra lép; 0: nincs előző.
+**/
+function GoBack() : byte;
+var
+	r : byte;
+	a, n : integer;
+begin
+	r := 0;
+	if (cur <> 0) then
+	begin
+		// elölről lépkedve az, amelyik után a mostani jön
+		a := 0;
+		n := entryLen(0);
+		while (n < cur) do
+		begin
+			a := n;
+			n := a + entryLen(a);
+		end;
+		cur := a;
+		r := 1;
+	end;
+	GoBack := r;
+end;
+
+
+/**
+A következő oldalra lép; 0: nincs következő.
+**/
+function GoForward() : byte;
+var
+	r : byte;
+	n : integer;
+begin
+	r := 0;
+	if (used <> 0) then
+	begin
+		n := cur + entryLen(cur);
+		if (n < used) then
+		begin
+			cur := n;
+			r := 1;
+		end;
+	end;
+	GoForward := r;
+end;
+
+end.

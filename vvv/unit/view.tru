@@ -1,0 +1,363 @@
+/*
+  View: az oldal a képernyőn, görgetés, a kiválasztott link
+  =========================================================
+
+  A látható 24 sor címe az addrs tömbben van. Az alsó sort az állapotsor
+  (Ui) eltakarhatja: BarOn = 1.
+
+  Előtte: @use "pool", "focus", "screen"
+*/
+Unit View;
+
+var
+	const LAST : byte = 23;
+	TopRow : integer = 0;
+	BarOn : byte = 0;
+	addrs : array[24] of integer;
+	r : integer = 0;
+
+
+/**
+A kibontott sor From..Stop oszlopai inverzbe; a szélső szóközök nem a linké.
+**/
+procedure markCells(From, Stop : byte);
+var
+	c : byte;
+begin
+	while ((From < Stop) and (Screen::cells[From] = 32)) do
+		inc(From);
+	while ((Stop > From) and (Screen::cells[Stop] = 32)) do
+		dec(Stop);
+	while (From <= Stop) do
+	begin
+		c := Screen::cells[From];
+		Screen::cells[From] := c ^ 128;
+		inc(From);
+	end;
+end;
+
+
+/**
+A kiválasztott linknek a képernyő S. sorába eső része inverzbe.
+**/
+procedure markLink(S : byte);
+var
+	sel, from, stop, n, c : byte;
+	d : integer;
+begin
+	sel := Focus::Selected;
+	if (sel = Focus::NONE) then
+		return();
+	r := TopRow + S;
+	d := Focus::FirstRow[sel];
+	if (r < d) then
+		return();
+	d := r - d;
+	n := Focus::Rows[sel];
+	if (d > n) then
+		return();
+	from := 0;
+	stop := 39;
+	if (d = 0) then
+		from := Focus::FirstCol[sel];
+	c := lo(d);
+	if (c = n) then
+		stop := Focus::LastCol[sel];
+	markCells(from, stop);
+end;
+
+
+/**
+Egy képernyősor kirajzolása, a kiválasztott link inverzben.
+**/
+procedure drawLine(S : byte);
+var
+	a : integer;
+begin
+	a := addrs[S];
+	Screen::Unpack(a);
+	if (a <> 0) then
+		markLink(S);
+	Screen::DrawCells(S);
+end;
+
+
+procedure drawLast();
+begin
+	if (BarOn = 0) then
+		drawLine(LAST);
+end;
+
+
+/**
+Az egész képernyő.
+**/
+procedure Draw();
+var
+	i : byte;
+begin
+	for i := 0 to 23 do
+		drawLine(i);
+	drawLast();
+end;
+
+
+/**
+A Row. sortól a látható sorok címei. Túl nagy sorszámnál a lap alja.
+**/
+procedure setTop(Row : integer);
+var
+	i : byte;
+	a, m : integer;
+begin
+	m := 0;
+	if (Pool::RowCount > 24) then
+		m := Pool::RowCount - 24;
+	if (Row > m) then
+		Row := m;
+	a := Pool::RowFrom(Pool::Start);
+	m := Row;
+	while (m <> 0) do
+	begin
+		a := Pool::NextRow(a);
+		m := m - 1;
+	end;
+	for i := 0 to 24 do
+	begin
+		addrs[i] := a;
+		a := Pool::NextRow(a);
+	end;
+	TopRow := Row;
+end;
+
+
+procedure GoTo(Row : integer);
+begin
+	setTop(Row);
+	Draw();
+end;
+
+
+procedure hideBar();
+begin
+	if (BarOn = 1) then
+	begin
+		BarOn := 0;
+		drawLine(LAST);
+	end;
+end;
+
+
+/**
+Egy sorral lejjebb (az oldal alján nem csinál semmit).
+**/
+procedure LineDown();
+var
+	i, j : byte;
+	a : integer;
+begin
+	a := addrs[23];
+	a := Pool::NextRow(a);
+	if (a = 0) then
+		return();
+	hideBar();
+	for i := 0 to 23 do
+	begin
+		j := i + 1;
+		addrs[i] := addrs[j];
+	end;
+	addrs[23] := a;
+	TopRow := TopRow + 1;
+	Screen::ScrollUp();
+	drawLine(LAST);
+end;
+
+
+/**
+Egy sorral feljebb (az oldal tetején nem csinál semmit).
+**/
+procedure LineUp();
+var
+	i, j : byte;
+	a : integer;
+begin
+	if (TopRow = 0) then
+		return();
+	a := addrs[0];
+	a := Pool::PrevRow(a);
+	hideBar();
+	i := 23;
+	while (i > 0) do
+	begin
+		j := i - 1;
+		addrs[i] := addrs[j];
+		dec(i);
+	end;
+	addrs[0] := a;
+	TopRow := TopRow - 1;
+	Screen::ScrollDown();
+	drawLine(0);
+end;
+
+
+/**
+Egy képernyővel lejjebb, egy sor átfedéssel.
+**/
+procedure PageDown();
+var
+	a, old : integer;
+begin
+	a := addrs[23];
+	a := Pool::NextRow(a);
+	if (a <> 0) then
+	begin
+		BarOn := 0;
+		GoTo(TopRow + 23);
+	end;
+end;
+
+
+/**
+Egy link sorainak újrarajzolása, ha látszanak.
+**/
+procedure redrawLink(N : byte);
+var
+	i, k : byte;
+	d, first : integer;
+begin
+	if (N <> Focus::NONE) then
+	begin
+		first := Focus::FirstRow[N];
+		k := Focus::Rows[N];
+		for i := 0 to 24 do
+		begin
+			d := TopRow + i;
+			if (d >= first) then
+			begin
+				d := d - first;
+				if (d <= k) then
+				begin
+					if (i < 23) then
+						drawLine(i)
+					else
+						drawLast();
+				end;
+			end;
+		end;
+	end;
+end;
+
+
+/**
+Látszik-e az N. link első sora (az állapotsor fölött).
+**/
+function visible(N : byte) : byte;
+var
+	d : integer;
+	v : byte;
+begin
+	v := 0;
+	d := Focus::FirstRow[N];
+	if (d >= TopRow) then
+	begin
+		d := d - TopRow;
+		if (d < 23) then
+			v := 1;
+	end;
+	visible := v;
+end;
+
+
+/**
+Az N. link legyen a kiválasztott; szükség esetén odagörget.
+**/
+procedure Select(N : byte);
+var
+	old : byte;
+	d : integer;
+begin
+	old := Focus::Selected;
+	Focus::Selected := N;
+	BarOn := 1;
+	if (visible(N) = 1) then
+	begin
+		if (old <> N) then
+			redrawLink(old);
+		redrawLink(N);
+	end
+	else
+	begin
+		// a link a képernyő felső harmadába kerül
+		d := Focus::FirstRow[N];
+		if (d > 8) then
+			d := d - 8
+		else
+			d := 0;
+		GoTo(d);
+	end;
+end;
+
+
+/**
+A következő (Dir = 1) vagy előző (Dir = 0) link sorszáma, NONE: nincs. Ha
+nincs kiválasztott, vagy már nem látszik, a látható linkekkel kezd.
+**/
+function NextLink(Dir : byte) : byte;
+var
+	i, n, s, r : byte;
+begin
+	n := Focus::Count;
+	s := Focus::Selected;
+	r := Focus::NONE;
+	if (s <> Focus::NONE) then
+		if (visible(s) = 0) then
+			s := Focus::NONE;
+	if (s <> Focus::NONE) then
+	begin
+		if (Dir = 1) then
+		begin
+			inc(s);
+			if (s < n) then
+				r := s;
+		end
+		else
+		if (s > 0) then
+			r := s - 1;
+	end
+	else
+	begin
+		i := 0;
+		while (i < n) do
+		begin
+			if (visible(i) = 1) then
+				if ((Dir = 0) or (r = Focus::NONE)) then
+					r := i;
+			inc(i);
+		end;
+		if ((r = Focus::NONE) and (Dir = 1)) then
+		begin
+			// a látható rész alatt az első
+			i := n;
+			while (i > 0) do
+			begin
+				dec(i);
+				if (Focus::FirstRow[i] >= TopRow) then
+					r := i;
+			end;
+		end;
+		if ((r = Focus::NONE) and (Dir = 0)) then
+		begin
+			// fölötte az utolsó
+			i := 0;
+			while (i < n) do
+			begin
+				if (Focus::FirstRow[i] < TopRow) then
+					r := i;
+				inc(i);
+			end;
+		end;
+	end;
+	NextLink := r;
+end;
+
+end.

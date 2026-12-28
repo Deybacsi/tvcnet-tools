@@ -1,0 +1,530 @@
+/*
+  Layout: szöveg tördelése 40 oszlopos sorokra
+  ============================================
+
+  Egyetlen sorpuffer van. Az eleje a már biztos szavak, utána a függő
+  szóközök, a végén az éppen gyűlő szó:
+
+      0        curEnd      wordStart     len
+      | szavak | szóközök  | épülő szó   |
+
+  Ha a len túllépi a szélességet, a sor a curEnd-ig kimegy, az épülő szó a
+  puffer elejére csúszik, a szóközök elvesznek. Ha maga a szó hosszabb a
+  sornál, a szélnél törik el.
+
+  A puffer laphatáron áll: a karakterek a 7E00h, a színek a 7E40h, a linkek
+  sorszámai (+1) a 7E80h címtől.
+
+  Előtte: @use "pool", "focus"
+*/
+Unit Layout;
+
+var
+	const COLS : byte = 40;
+	lineC : array[64] of byte at $7E00;
+	lineK : array[64] of byte at $7E40;
+	lineF : array[64] of byte at $7E80;
+	len : byte = 0;
+	curEnd : byte = 0;
+	wordStart : byte = 0;
+	inWord : byte = 0;
+
+	// a következő karakterek jellemzői
+	Color : byte = 15;
+	Link : byte = 0;               // a link sorszáma + 1, 0: nem link
+	Rev : byte = 0;                // 0 vagy 80h
+	Upper : byte = 0;
+
+	// a blokk jellemzői
+	indent : byte = 0;
+	width : byte = 40;
+	center : byte = 0;
+	firstLine : byte = 0;
+	hasLink : byte = 0;            // van link a blokkban
+	Marker : array[40] of byte;
+	MarkerLen : byte = 0;
+	MarkerColor : byte = 15;
+
+	// PutText: a szöveg helye és vége
+	TextPos : integer = 0;
+	TextEnd : integer = 0;
+
+	// a sor kiírásához
+	off : byte = 0;
+	keep : byte = 0;
+	recLen : byte = 0;
+	runs : byte = 0;
+	mk : byte = 0;
+	mvFrom : byte = 0;
+	mvCount : byte = 0;
+	ch : byte = 0;
+
+
+/**
+A sorpuffer első Count karakteréből kész sor lesz a poolban.
+**/
+procedure flush(Count : byte);
+var
+	n, i, size : byte;
+begin
+	off := indent;
+	if (center = 1) then
+	begin
+		// a sor végi sima szóköz nem számít, a nem törhető és az inverz igen
+		n := Count;
+		while (n > curEnd) do
+		begin
+			if (lineC[n - 1] <> 32) then break;
+			dec(n);
+		end;
+		n := width - n;
+		n := n >> 1;
+		off := off + n;
+	end;
+	keep := Count;
+	while (keep > 0) do
+	begin
+		if (lineC[keep - 1] <> 32) then break;
+		dec(keep);
+	end;
+	mk := 0;
+	if (firstLine = 1) then
+		mk := MarkerLen;
+	if (keep <> 0) then
+		recLen := off + keep
+	else
+		recLen := mk;
+	// legfeljebb ekkora: karakterenként egy színszakasz, plusz a jelölőé
+	size := keep + keep;
+	size := size + recLen;
+	size := size + 5;
+	if (Pool::Reserve(size) = 1) then
+	begin
+		asm("
+		ld de,[Pool_RecEnd]     ;keep
+		ld a,[Layout_recLen]    ;keep
+		ld (de),a               ;keep
+		inc de
+		or a
+		jp z,ly_norow
+		; behúzás, benne a jelölő
+		push de
+		ld a,[Layout_off]       ;keep
+		or a
+		jr z,ly_noindent
+		ld b,a                  ;keep
+		ld a,$20                ;keep
+ly_ind:
+		ld (de),a               ;keep
+		inc de
+		djnz ly_ind
+ly_noindent:
+		; a megmaradó karakterek
+		ld a,[Layout_keep]      ;keep
+		or a
+		jr z,ly_nocells
+		ld c,a                  ;keep
+		ld b,0                  ;keep
+		ld hl,$7E00             ;keep
+		ldir
+ly_nocells:
+		pop de
+		push de
+		ld a,[Layout_mk]        ;keep
+		or a
+		jr z,ly_nomarker
+		ld c,a                  ;keep
+		ld b,0                  ;keep
+		ld hl,Layout_Marker     ;keep
+		ldir
+ly_nomarker:
+		; a színszakaszok a karakterek után: DE a [k] helye
+		pop hl
+		ld a,[Layout_recLen]    ;keep
+		ld e,a                  ;keep
+		ld d,0                  ;keep
+		add hl,de
+		ex de,hl
+		push de
+		inc de
+		xor a
+		ld [Layout_runs],a      ;keep
+		ld c,$FF                ;keep; az utolsó szín
+		ld a,[Layout_mk]        ;keep
+		or a
+		jr z,ly_nomkcolor
+		xor a
+		ld (de),a               ;keep
+		inc de
+		ld a,[Layout_MarkerColor] ;keep
+		ld (de),a               ;keep
+		inc de
+		ld c,a                  ;keep
+		ld a,1                  ;keep
+		ld [Layout_runs],a      ;keep
+ly_nomkcolor:
+		ld a,[Layout_keep]      ;keep
+		or a
+		jr z,ly_runs_end
+		ld b,a                  ;keep
+		ld hl,$7E00             ;keep
+ly_runs_l:
+		ld a,(hl)               ;keep
+		cp $20
+		jr z,ly_runs_next
+		set 6,l
+		ld a,(hl)               ;keep
+		res 6,l
+		cp c
+		jr z,ly_runs_next
+		ld c,a                  ;keep
+		; az első szakasz a 0. oszloptól tart
+		ld a,[Layout_runs]      ;keep
+		or a
+		jr z,ly_runs_col
+		ld a,[Layout_off]       ;keep
+		add a,l
+ly_runs_col:
+		ld (de),a               ;keep
+		inc de
+		ld a,c                  ;keep
+		ld (de),a               ;keep
+		inc de
+		ld a,[Layout_runs]      ;keep
+		inc a
+		ld [Layout_runs],a      ;keep
+ly_runs_next:
+		inc l
+		djnz ly_runs_l
+ly_runs_end:
+		pop hl
+		ld a,[Layout_runs]      ;keep
+		ld (hl),a               ;keep
+		jr ly_close
+ly_norow:
+		ld (de),a               ;keep; k = 0
+		inc de
+ly_close:
+		; DE a méret helye
+		ld hl,[Pool_RecEnd]     ;keep
+		ex de,hl
+		push hl
+		or a
+		sbc hl,de
+		ld a,l                  ;keep
+		inc a
+		pop hl
+		ld (hl),a               ;keep
+		inc hl
+		ld [Pool_RecEnd],hl     ;keep
+		");
+		if (hasLink = 1) then
+		begin
+			i := 0;
+			while (i < keep) do
+			begin
+				n := lineF[i];
+				if (n <> 0) then
+				begin
+					n := n - 1;
+					size := off + i;
+					Focus::Touch(n, Pool::RowCount, size);
+				end;
+				inc(i);
+			end;
+		end;
+		Pool::RowCount := Pool::RowCount + 1;
+	end;
+	firstLine := 0;
+end;
+
+
+/**
+A puffer eleje kiment: a mvFrom-tól mvCount karakter az elejére.
+**/
+procedure shift();
+begin
+	if (mvCount <> 0) then
+	begin
+		asm("
+		ld h,$7E                ;keep
+		ld d,h                  ;keep
+		ld a,[Layout_mvFrom]    ;keep
+		ld l,a                  ;keep
+		ld e,0                  ;keep
+		ld a,[Layout_mvCount]   ;keep
+		ld c,a                  ;keep
+		ld b,0                  ;keep
+		push bc
+		push hl
+		ldir
+		pop hl
+		pop bc
+		push bc
+		push hl
+		ld e,$40                ;keep
+		set 6,l
+		ldir
+		pop hl
+		pop bc
+		ld e,$80                ;keep
+		set 7,l
+		ldir
+		");
+	end;
+	len := mvCount;
+	curEnd := 0;
+	wordStart := 0;
+end;
+
+
+/**
+Az épülő szó túllépte a sort (a ly_word hívja).
+**/
+procedure Overflow();
+begin
+	if (wordStart > 0) then
+	begin
+		mvFrom := wordStart;
+		flush(curEnd);
+	end
+	else
+	begin
+		mvFrom := width;
+		curEnd := width;
+		flush(width);
+	end;
+	mvCount := len - mvFrom;
+	shift();
+end;
+
+
+procedure Open(Ind, Ctr : byte);
+begin
+	indent := Ind;
+	width := COLS - Ind;
+	center := Ctr;
+	firstLine := 1;
+	hasLink := 0;
+	MarkerLen := 0;
+	len := 0;
+	curEnd := 0;
+	wordStart := 0;
+	inWord := 0;
+	// Sosem igaz: a hívás azért kell, hogy a fordító ne dobja ki az Overflow()-t,
+	// amit csak az assembly hív.
+	if (width > COLS) then
+		Overflow();
+end;
+
+
+/**
+A szöveg a TextPos-tól a TextEnd-ig vagy az első különleges karakterig
+(sortörés, & * < [ \\); a TextPos ott áll meg.
+**/
+procedure PutText();
+begin
+	asm("
+	ld hl,[Layout_TextPos]  ;keep
+ly_text:
+	ld de,[Layout_TextEnd]  ;keep
+	ld a,l                  ;keep
+	cp e
+	jr nz,ly_text_go
+	ld a,h                  ;keep
+	cp d
+	jp z,ly_text_end
+ly_text_go:
+	ld a,(hl)               ;keep
+	cp $5D
+	jr nc,ly_text_plain
+	cp $5B
+	jp nc,ly_text_end
+	cp $3D
+	jr nc,ly_text_plain
+	cp $3C
+	jp z,ly_text_end
+	cp $2A
+	jp z,ly_text_end
+	cp $26
+	jp z,ly_text_end
+	cp $15
+	jp z,ly_text_end
+ly_text_plain:
+	inc hl
+	; eddig már feldolgoztuk a szöveget: a sorok idáig nőhetnek
+	ld [Pool_Limit],hl      ;keep
+	push hl
+	call ly_char
+	pop hl
+	jp ly_text
+
+; A = egy karakter; a 20h törhető szóköz
+ly_char:
+	cp $20
+	jr z,ly_space
+; a szó egy karaktere (a nem törhető szóköz is)
+ly_word:
+	ld e,a                  ;keep
+	ld a,[Layout_Upper]     ;keep
+	or a
+	jr z,ly_word_case
+	ld a,e                  ;keep
+	cp $61
+	jr c,ly_word_case
+	cp $7B
+	jr nc,ly_word_case
+	res 5,e
+ly_word_case:
+	ld a,[Layout_Rev]       ;keep
+	or e
+	ld e,a                  ;keep
+	call ly_store
+	ld a,1                  ;keep
+	ld [Layout_inWord],a    ;keep
+	ld a,[Layout_width]     ;keep
+	cp b
+	ret nc
+	jp Layout_Overflow
+ly_space:
+	ld a,[Layout_inWord]    ;keep
+	or a
+	jr z,ly_space_more
+	ld a,[Layout_len]       ;keep
+	ld [Layout_curEnd],a    ;keep
+	xor a
+	ld [Layout_inWord],a    ;keep
+ly_space_more:
+	; a szélesség + 1 fölött a szóköz úgysem látszana
+	ld a,[Layout_len]       ;keep
+	ld b,a                  ;keep
+	ld a,[Layout_width]     ;keep
+	cp b
+	jr c,ly_space_full
+	ld a,[Layout_Rev]       ;keep
+	or $20
+	ld e,a                  ;keep
+	call ly_store
+ly_space_full:
+	ld a,b                  ;keep
+	ld [Layout_wordStart],a ;keep
+	ret
+; E = a cella; utána B = az új hossz
+ly_store:
+	ld a,[Layout_len]       ;keep
+	ld l,a                  ;keep
+	ld h,$7E                ;keep
+	inc a
+	ld [Layout_len],a       ;keep
+	ld b,a                  ;keep
+	ld (hl),e               ;keep
+	set 6,l
+	ld a,[Layout_Color]     ;keep
+	ld (hl),a               ;keep
+	res 6,l
+	set 7,l
+	ld a,[Layout_Link]      ;keep
+	ld (hl),a               ;keep
+	ret
+ly_text_end:
+	ld [Layout_TextPos],hl  ;keep
+	");
+end;
+
+
+/**
+Egy karakter kiírása, akkor is, ha a PutText() különlegesnek venné.
+**/
+procedure PutChar(ch : global byte);
+begin
+	asm("
+	ld a,[Layout_ch]        ;keep
+	call ly_char
+	");
+end;
+
+
+/**
+Nem törhető szóköz.
+**/
+procedure PutNbsp();
+begin
+	asm("
+	ld a,$20                ;keep
+	call ly_word
+	");
+end;
+
+
+procedure endWord();
+begin
+	if (inWord = 1) then
+		curEnd := len;
+	inWord := 0;
+	if (len > width) then
+		len := width;
+end;
+
+
+/**
+Kényszerített sortörés.
+**/
+procedure NewLine();
+begin
+	endWord();
+	flush(len);
+	mvCount := 0;
+	shift();
+end;
+
+
+/**
+A blokk vége: az utolsó sor is kimegy; egy blokk legalább egy sor.
+**/
+procedure Close();
+begin
+	if ((len <> 0) or (firstLine = 1)) then
+		NewLine();
+end;
+
+
+/**
+Üres sor (két blokk között).
+**/
+procedure EmptyRow();
+begin
+	Open(0, 0);
+	NewLine();
+end;
+
+
+/**
+Egy előre formázott sor: tördelés és jelölés nélkül, a 40. oszlopnál levágva.
+A szöveg a Text címen, N karakter.
+**/
+procedure RawRow(Text : pointer; N : byte);
+var
+	i, c : byte;
+begin
+	Open(0, 0);
+	if (N > COLS) then
+		N := COLS;
+	i := 0;
+	while (i < N) do
+	begin
+		c := Text[i];
+		if (Upper = 1) then
+			if (c >= 97) then
+				if (c <= 122) then
+					c := c - 32;
+		c := c | Rev;
+		lineC[i] := c;
+		lineK[i] := Color;
+		inc(i);
+	end;
+	len := N;
+	flush(N);
+	len := 0;
+end;
+
+end.

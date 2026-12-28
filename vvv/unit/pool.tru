@@ -1,0 +1,196 @@
+/*
+  Pool: az oldal memóriája az U2-ben (8000h-BFFFh)
+  ================================================
+
+  Két végéről telik: a letöltött oldal (nyers 8TML szöveg) a tetején van, a
+  kész sorok alulról nőnek. A parser elölről fogyasztja a nyers szöveget, így
+  a sorok belenőhetnek a már feldolgozott részbe. Akkor van tele, ha a sorok
+  elérik a még fel nem dolgozott szöveget; ilyenkor az oldal vége lemarad
+  (Full = 1).
+
+  Kétféle bejegyzés követi egymást:
+      sor:  [n] [n karakter] [k] [k x (oszlop, szín)] [méret]
+      adat: [FFh] [hossz] [hossz byte] [méret]           (pl. egy link címe)
+  Az utolsó byte a bejegyzés teljes mérete, így visszafelé is be lehet járni.
+  Egy sor első szakaszának oszlopa mindig 0.
+*/
+Unit Pool;
+
+var
+	const FIRST_ADDR : integer = $8000;
+	const END_ADDR : integer = $C000;
+	const DATA_MARK : byte = $FF;
+
+	Start : integer = $8000;
+	RecEnd : integer = $8000;      // ide kerül a következő bejegyzés
+	Limit : integer = $C000;       // eddig nőhetnek a bejegyzések
+	RawStart : integer = $C000;
+	RawEnd : integer = $C000;
+	RowCount : integer = 0;
+	Full : byte = 0;
+	pp : pointer;
+	addr : integer = 0;
+	room : integer = 0;
+	mvLen : integer = 0;
+
+
+procedure Reset();
+begin
+	Start := FIRST_ADDR;
+	RecEnd := FIRST_ADDR;
+	Limit := END_ADDR;
+	RowCount := 0;
+	Full := 0;
+end;
+
+
+/**
+A pool elejére letöltött Len byte átmozgatása a tetejére.
+**/
+procedure MoveToTop(mvLen : global integer);
+begin
+	RawEnd := END_ADDR;
+	RawStart := RawEnd - mvLen;
+	if (mvLen <> 0) then
+	begin
+		asm("
+		ld bc,[Pool_mvLen]      ;keep
+		ld hl,$7FFF             ;keep
+		add hl,bc
+		ld de,$BFFF             ;keep
+		lddr
+		");
+	end;
+end;
+
+
+/**
+Elfér-e még N byte a Limit alatt (1), vagy tele van (0, és Full = 1).
+**/
+function Reserve(N : byte) : byte;
+var
+	r : byte;
+begin
+	r := 0;
+	if (Full = 0) then
+	begin
+		addr := RecEnd + N;
+		if (addr < Limit) then
+			r := 1
+		else
+			Full := 1;
+	end;
+	Reserve := r;
+end;
+
+
+/**
+Adat bejegyzés Len byte-nak (legfeljebb 252); a hasznos rész címe, 0: nem
+fért el.
+**/
+function AddData(Len : byte) : integer;
+var
+	n : byte;
+	a : integer;
+begin
+	a := 0;
+	n := Len + 3;
+	if (Reserve(n) = 1) then
+	begin
+		pp := RecEnd;
+		pp[0] := DATA_MARK;
+		pp[1] := Len;
+		a := RecEnd + 2;
+		pp := a;
+		pp := pp + Len;
+		pp[0] := n;
+		RecEnd := RecEnd + n;
+	end;
+	AddData := a;
+end;
+
+
+/**
+Az A címtől az első sor címe (az adat bejegyzéseket átlépi), 0: nincs több.
+**/
+function RowFrom(A : integer) : integer;
+var
+	go, n : byte;
+begin
+	go := 1;
+	while (go = 1) do
+	begin
+		if (A >= RecEnd) then
+		begin
+			A := 0;
+			go := 0;
+		end
+		else
+		begin
+			pp := A;
+			if (pp[0] = DATA_MARK) then
+			begin
+				n := pp[1];
+				A := A + n;
+				A := A + 3;
+			end
+			else
+				go := 0;
+		end;
+	end;
+	RowFrom := A;
+end;
+
+
+/**
+Az A címen lévő sor utáni sor címe, 0: nincs több. A = 0-ra is 0.
+**/
+function NextRow(A : integer) : integer;
+var
+	n : byte;
+begin
+	if (A <> 0) then
+	begin
+		pp := A;
+		n := pp[0];
+		A := A + n;
+		pp := pp + n;
+		n := pp[1];
+		n := n + n;
+		n := n + 3;
+		A := A + n;
+		A := RowFrom(A);
+	end;
+	NextRow := A;
+end;
+
+
+/**
+Az A címen lévő sor előtti sor címe, 0: ez az első.
+**/
+function PrevRow(A : integer) : integer;
+var
+	go, n : byte;
+begin
+	go := 1;
+	while (go = 1) do
+	begin
+		if (A <= Start) then
+		begin
+			A := 0;
+			go := 0;
+		end
+		else
+		begin
+			pp := A - 1;
+			n := pp[0];
+			A := A - n;
+			pp := A;
+			if (pp[0] <> DATA_MARK) then
+				go := 0;
+		end;
+	end;
+	PrevRow := A;
+end;
+
+end.
