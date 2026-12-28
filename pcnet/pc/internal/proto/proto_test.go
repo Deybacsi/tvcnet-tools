@@ -79,6 +79,47 @@ func helloReply() []byte {
 	return binary.LittleEndian.AppendUint16(d, 12666)
 }
 
+func TestHelloV2AndDrive(t *testing.T) {
+	var selected []byte
+	addr := fakeTVC(t, func(op byte, data []byte) (Status, []byte) {
+		switch op {
+		case OpHello:
+			d := []byte{2}
+			d = binary.LittleEndian.AppendUint16(d, 1024)
+			d = append(d, Text("0.2")...)
+			d = binary.LittleEndian.AppendUint16(d, 7225)
+			d = append(d, 2, 0, 0x87)
+			d = append(d, Text("NanoSD")...)
+			d = append(d, Text("NanoSD v1")...)
+			d = append(d, 1, 0x06)
+			d = append(d, Text("USB")...)
+			return OK, append(d, Text("TVC256k++")...)
+		case OpDrive:
+			selected = append(selected, data...)
+			return OK, nil
+		}
+		return BadRequest, nil
+	})
+	c, err := Dial(addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.Info.Version != 2 || c.Info.CopyMax != 7225 || len(c.Info.Drives) != 2 || c.Info.Drives[1].Name != "USB" ||
+		c.Info.Drives[1].About != "TVC256k++" || c.Drive != 0 {
+		t.Fatalf("HELLO: %+v", c.Info)
+	}
+	if err := c.SelectDrive(1); err != nil || c.Drive != 1 || len(selected) != 1 || selected[0] != 1 {
+		t.Fatalf("SelectDrive: %v %d %v", err, c.Drive, selected)
+	}
+	if c.Current().Flags&DriveReady != 0 || c.Current().Flags&DriveWritable != 0 {
+		t.Errorf("a USB nem kész és nem írható: %+v", c.Current())
+	}
+	if err := c.SelectDrive(5); !IsStatus(err, NotFound) {
+		t.Errorf("SelectDrive(5) = %v", err)
+	}
+}
+
 func TestHelloAndList(t *testing.T) {
 	entry := func(name string, typ byte, size uint32) []byte {
 		e := []byte(name + "            ")[:12]
@@ -106,7 +147,10 @@ func TestHelloAndList(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if c.Info.MaxMsg != 1024 || c.Info.Program != "0.1" || !c.Info.SD || c.Info.NanoSD != "NanoSD v1" || c.Info.CopyMax != 12666 {
+	// Az 1-es verziójú TVC program: egy meghajtó, a NanoSD
+	if c.Info.MaxMsg != 1024 || c.Info.Program != "0.1" || c.Info.CopyMax != 12666 || len(c.Info.Drives) != 1 ||
+		c.Info.Drives[0].About != "NanoSD v1" || c.Info.Drives[0].Flags != DriveWritable|DriveDirs|DriveStripsCas|DriveReady ||
+		c.Current() == nil || !c.StripsCas() {
 		t.Errorf("HELLO: %+v", c.Info)
 	}
 	entries, err := c.List()

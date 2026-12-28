@@ -1,0 +1,395 @@
+/*
+  Drives unit TRSE-hez (Videoton TV Computer)
+  ===========================================
+
+  A gépben lévő tárolók megkeresése és egységes kezelése: a NanoSD IO kártya
+  (nanosd unit) és a TVC256k++ kártya meghajtói (card256 unit: USB pendrive,
+  PSRAM, a kártya flash-e). A hívások ugyanazok, mint a tároló unitokban
+  (Pwd, ChDir, ListFirst, OpenRead, ...), a unit a kiválasztott meghajtó
+  unitjának adja tovább őket, és az eredményt közös kódokra fordítja.
+
+  A programnak a két tároló unitot is használnia kell, ezt előtte:
+
+      @use "unit/nanosd"
+      @use "unit/card256"
+      @use "unit/drives"
+
+  Használat:
+
+      Drives::Detect();                    // mi van a gépben
+      for i := 0 to Drives::Count do ...   // Drives::Kinds[i]: KIND_...
+      Drives::Select(Drives::KIND_USB);    // innentől minden hívás ide megy
+      st := Drives::OpenRead("/GAMES/PROG.CAS");
+
+  A TVCnet saját flash-e (tvcflash unit) nincs itt: azt a PC közvetlenül, a
+  TVCnet weboldalán éri el, a TVC-n át csak lassabb lenne.
+*/
+Unit Drives;
+
+var
+	// Meghajtó fajták
+	const KIND_NANOSD : byte = 0;
+	const KIND_USB : byte = 1;      // TVC256k++: USB pendrive
+	const KIND_PSRAM : byte = 2;    // TVC256k++: PSRAM
+	const KIND_C256FLASH : byte = 3; // TVC256k++: a kártya flash-e
+	const KIND_NONE : byte = $FF;
+
+	// Közös eredménykódok (az eredeti a Raw-ban)
+	const OK : byte = 0;
+	const END_OF_LIST : byte = 1;
+	const NOT_FOUND : byte = 2;     // nincs ilyen fájl vagy könyvtár
+	const EXISTS : byte = 3;        // már van ilyen
+	const NO_MEDIA : byte = 4;      // nincs kártya, SD vagy pendrive
+	const BAD_NAME : byte = 5;
+	const READ_ONLY : byte = 6;     // a meghajtó csak olvasható
+	const FAILED : byte = $FF;      // más hiba: a Raw-ban a tároló kódja
+
+	// A meghajtó tulajdonságai (Flags)
+	const F_WRITABLE : byte = 1;
+	const F_DIRS : byte = 2;        // vannak könyvtárak
+	const F_STRIPS_CAS : byte = 4;  // olvasáskor levágja a .CAS fejlécét
+
+	// Detect() után: a meghajtók (legfeljebb 4) fajtája
+	Count : byte = 0;
+	Kinds : array[4] of byte;
+	// A kiválasztott meghajtó (KIND_NONE: egyik sem)
+	Current : byte = $FF;
+	// Az utolsó hívás eredeti kódja (a tároló unité)
+	Raw : byte = 0;
+	// ListFirst/ListNext után a bejegyzés (17 byte, mint a NanoSD-nél),
+	// OpenRead után a méret
+	Entry : array[17] of byte;
+	FileSize : array[4] of byte;
+
+	res : byte = 0;
+	k : byte = 0;
+
+
+/**
+Belső: egy tároló kódja közös kódra.
+**/
+function mapCode(C : byte) : byte;
+begin
+	Raw := C;
+	res := FAILED;
+	if (C = 0) then
+		res := OK;
+	if (Current = KIND_NANOSD) then
+	begin
+		if (C = NanoSD::END_OF_LIST) then res := END_OF_LIST;
+		if (C = NanoSD::ST_NO_SD) then res := NO_MEDIA;
+		if (C = NanoSD::NO_CARD) then res := NO_MEDIA;
+		// 82h: nincs fájl, 8Dh: nincs könyvtár, 98h: a törlendő fájl nincs meg
+		if (C = $82) then res := NOT_FOUND;
+		if (C = $8D) then res := NOT_FOUND;
+		if (C = $98) then res := NOT_FOUND;
+		// 94h: a könyvtárat nem sikerült létrehozni (a leggyakoribb ok: már van)
+		if (C = $94) then res := EXISTS;
+	end
+	else
+	begin
+		if (C = Card256::END_OF_LIST) then res := END_OF_LIST;
+		if (C = Card256::ST_NO_FILE) then res := NOT_FOUND;
+		if (C = Card256::ST_NO_PATH) then res := NOT_FOUND;
+		if (C = Card256::ST_EXIST) then res := EXISTS;
+		if (C = Card256::ST_NOT_ENABLED) then res := NO_MEDIA;
+		if (C = Card256::NO_CARD) then res := NO_MEDIA;
+		if (C = Card256::ST_INVALID_NAME) then res := BAD_NAME;
+		if (C = Card256::ST_WRITE_PROTECTED) then res := READ_ONLY;
+		// a PSRAM és a flash (littlefs) kódjai
+		if (C = Card256::ST_LFS_READONLY) then res := READ_ONLY;
+		if (C = Card256::ST_LFS_NOENT) then res := NOT_FOUND;
+		if (C = Card256::ST_LFS_EXIST) then res := EXISTS;
+	end;
+	mapCode := res;
+end;
+
+
+/**
+Megkeresi a tárolókat: NanoSD, TVC256k++ (az USB mindig a listában van, a
+PSRAM és a flash csak, ha a kártya szerint használható). A Count és a Kinds
+kitöltve; a Current az első (vagy KIND_NONE).
+**/
+procedure Detect();
+begin
+	Count := 0;
+	if (NanoSD::Detect() = NanoSD::OK) then
+	begin
+		Kinds[Count] := KIND_NANOSD;
+		inc(Count);
+	end;
+	if (Card256::Detect() = Card256::OK) then
+	begin
+		Kinds[Count] := KIND_USB;
+		inc(Count);
+		if (Card256::DriveReady(Card256::DRIVE_PSRAM) = 1) then
+		begin
+			Kinds[Count] := KIND_PSRAM;
+			inc(Count);
+		end;
+		if (Card256::DriveReady(Card256::DRIVE_FLASH) = 1) then
+		begin
+			Kinds[Count] := KIND_C256FLASH;
+			inc(Count);
+		end;
+	end;
+	Current := KIND_NONE;
+	if (Count <> 0) then
+		Current := Kinds[0];
+	if (Current <> KIND_NANOSD) then
+		if (Current <> KIND_NONE) then
+			Card256::Drive := Current - 1;
+end;
+
+
+/**
+1, ha a fajta meghajtó a listában van.
+**/
+function Has(Kind : byte) : byte;
+var
+	i, r : byte;
+begin
+	r := 0;
+	if (Count <> 0) then
+		for i := 0 to Count do
+			if (Kinds[i] = Kind) then
+				r := 1;
+	Has := r;
+end;
+
+
+/**
+Meghajtó választás. OK vagy NOT_FOUND (nincs ilyen a gépben).
+**/
+function Select(Kind : byte) : byte;
+begin
+	res := NOT_FOUND;
+	if (Has(Kind) = 1) then
+	begin
+		Current := Kind;
+		if (Kind <> KIND_NANOSD) then
+			Card256::Drive := Kind - 1;
+		res := OK;
+	end;
+	Select := res;
+end;
+
+
+/**
+Van-e benne adathordozó (NanoSD: SD kártya, USB: pendrive), 1 vagy 0.
+**/
+function Ready(Kind : byte) : byte;
+begin
+	res := 0;
+	if (Kind = KIND_NANOSD) then
+		res := NanoSD::SdPresent();
+	if (Kind = KIND_USB) then
+		res := Card256::UsbPresent();
+	if (Kind = KIND_PSRAM) then
+		res := Card256::DriveReady(Card256::DRIVE_PSRAM);
+	if (Kind = KIND_C256FLASH) then
+		res := Card256::DriveReady(Card256::DRIVE_FLASH);
+	Ready := res;
+end;
+
+
+/**
+A meghajtó tulajdonságai: F_WRITABLE, F_DIRS, F_STRIPS_CAS. (A TVC256k++
+firmware-je a PSRAM-ot és a flash-t csak olvasásra nyitja.)
+**/
+function Flags(Kind : byte) : byte;
+begin
+	res := F_DIRS | F_STRIPS_CAS;
+	if (Kind = KIND_NANOSD) then
+		res := res | F_WRITABLE;
+	if (Kind = KIND_USB) then
+		res := res | F_WRITABLE;
+	Flags := res;
+end;
+
+
+/**
+Egy ReadChunk(), illetve Write() legfeljebb ennyi byte a kiválasztott meghajtón.
+**/
+function ReadMax() : byte;
+begin
+	res := Card256::READ_MAX;
+	if (Current = KIND_NANOSD) then
+		res := 64;
+	ReadMax := res;
+end;
+
+function WriteMax() : byte;
+begin
+	res := Card256::WRITE_MAX;
+	if (Current = KIND_NANOSD) then
+		res := NanoSD::MAX_PUT;
+	WriteMax := res;
+end;
+
+
+// ---------------------------------------------------------------------
+// A tároló hívásai a kiválasztott meghajtóra
+// ---------------------------------------------------------------------
+
+function Pwd(Buf : pointer) : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::Pwd(Buf)
+	else
+		k := Card256::Pwd(Buf);
+	Pwd := mapCode(k);
+end;
+
+function ChDir(Path : pointer) : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::ChDir(Path)
+	else
+		k := Card256::ChDir(Path);
+	ChDir := mapCode(k);
+end;
+
+function MkDir(Path : pointer) : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::MkDir(Path)
+	else
+		k := Card256::MkDir(Path);
+	MkDir := mapCode(k);
+end;
+
+function RmDir(Path : pointer) : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::RmDir(Path)
+	else
+		k := Card256::RmDir(Path);
+	RmDir := mapCode(k);
+end;
+
+function Delete(Path : pointer) : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::Delete(Path)
+	else
+		k := Card256::Delete(Path);
+	Delete := mapCode(k);
+end;
+
+
+/**
+Belső: a tároló bejegyzése az Entry-be.
+**/
+procedure takeEntry();
+var
+	i : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		for i := 0 to 17 do
+			Entry[i] := NanoSD::Entry[i]
+	else
+		for i := 0 to 17 do
+			Entry[i] := Card256::Entry[i];
+end;
+
+function ListFirst() : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::ListFirst()
+	else
+		k := Card256::ListFirst();
+	if (k = 0) then
+		takeEntry();
+	ListFirst := mapCode(k);
+end;
+
+function ListNext() : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::ListNext()
+	else
+		k := Card256::ListNext();
+	if (k = 0) then
+		takeEntry();
+	ListNext := mapCode(k);
+end;
+
+procedure ListStop();
+begin
+	if (Current = KIND_NANOSD) then
+		NanoSD::ListStop()
+	else
+		Card256::ListStop();
+end;
+
+function OpenRead(Path : pointer) : byte;
+var
+	i : byte;
+begin
+	if (Current = KIND_NANOSD) then
+	begin
+		k := NanoSD::OpenRead(Path);
+		for i := 0 to 4 do
+			FileSize[i] := NanoSD::FileSize[i];
+	end
+	else
+	begin
+		k := Card256::OpenRead(Path);
+		for i := 0 to 4 do
+			FileSize[i] := Card256::FileSize[i];
+	end;
+	OpenRead := mapCode(k);
+end;
+
+function ReadChunk(Buf : pointer) : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::ReadChunk(Buf)
+	else
+		k := Card256::ReadChunk(Buf);
+	ReadChunk := k;
+end;
+
+function CloseRead() : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::CloseRead()
+	else
+		k := Card256::CloseRead();
+	CloseRead := mapCode(k);
+end;
+
+/**
+Fájl létrehozása írásra, nyersen (a .CAS is a saját fejlécével). Figyelem: a
+NanoSD egy létező fájl végéhez fűz, a TVC256k++ felülír; felülíráshoz előbb
+Delete() kell.
+**/
+function Create(Path : pointer) : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::Create(Path, NanoSD::TYPE_RAW)
+	else
+		k := Card256::Create(Path, 0);
+	Create := mapCode(k);
+end;
+
+function Write(Buf : pointer; Len : byte) : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::Write(Buf, Len)
+	else
+		k := Card256::Write(Buf, Len);
+	Write := mapCode(k);
+end;
+
+function CloseWrite() : byte;
+begin
+	if (Current = KIND_NANOSD) then
+		k := NanoSD::CloseWrite()
+	else
+		k := Card256::CloseWrite();
+	CloseWrite := mapCode(k);
+end;
+
+end.

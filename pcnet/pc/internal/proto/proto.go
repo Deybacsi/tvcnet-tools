@@ -27,6 +27,7 @@ import (
 const (
 	OpHello      byte = 0x01
 	OpBye        byte = 0x02
+	OpDrive      byte = 0x03 // a 2-es verziótól
 	OpPwd        byte = 0x10
 	OpCd         byte = 0x11
 	OpList       byte = 0x12
@@ -42,8 +43,9 @@ const (
 	OpCopy       byte = 0x40
 )
 
-// Version a PCnet protokoll verziója, amit ez a kliens ismer (a HELLO-ban megy).
-const Version = 1
+// Version a PCnet protokoll verziója, amit ez a kliens ismer (a HELLO-ban
+// megy). Az 1-es TVC programot is kezeli (egy meghajtó: a NanoSD).
+const Version = 2
 
 // DefaultPort a TVCnet LISTEN alapportja.
 const DefaultPort = 6464
@@ -63,6 +65,13 @@ const (
 	NotOpen    Status = 0x07
 	BadName    Status = 0x08
 	Aborted    Status = 0x09
+	ReadOnly   Status = 0x0A // a 2-es verziótól: a meghajtó csak olvasható
+
+	// Ezeket csak a PC oldali tárolók adják (a TVCnet flash, flash.Client),
+	// a PCnet TVC nem küldi őket.
+	NotSupported Status = 0x40 // a tároló nem tud ilyet (pl. könyvtárat)
+	Full         Status = 0x41 // betelt a tároló
+	Busy         Status = 0x42 // a TVCnet most nem ír, mert a TVC éppen beszél vele
 )
 
 // String az állapot magyar leírása, a felhasználónak szóló üzenetekhez.
@@ -75,11 +84,11 @@ func (s Status) String() string {
 	case Exists:
 		return "már van ilyen nevű fájl vagy könyvtár"
 	case NoSD:
-		return "nincs SD kártya a NanoSD-ben"
+		return "nincs tároló, vagy nincs benne SD kártya, pendrive"
 	case TooBig:
 		return "a fájl nem fér a TVC memóriájába"
 	case IOError:
-		return "a NanoSD hibát jelzett"
+		return "a tároló hibát jelzett"
 	case BadRequest:
 		return "hibás kérés"
 	case NotOpen:
@@ -88,6 +97,14 @@ func (s Status) String() string {
 		return "a név nem 8.3-as, vagy túl mély az útvonal"
 	case Aborted:
 		return "a TVC-n megszakították az átvitelt"
+	case ReadOnly:
+		return "a meghajtó csak olvasható"
+	case NotSupported:
+		return "ezen a tárolón nincs ilyen művelet (a TVCnet flash-en nincs könyvtár)"
+	case Full:
+		return "betelt a tároló"
+	case Busy:
+		return "a TVC éppen a TVCnet-tel beszél, próbáld újra később"
 	}
 	return fmt.Sprintf("ismeretlen állapot (%02Xh)", byte(s))
 }
@@ -102,7 +119,7 @@ type StatusError struct {
 
 func (e *StatusError) Error() string {
 	if e.Status == IOError && len(e.Detail) > 0 {
-		return fmt.Sprintf("%s (NanoSD kód: %02Xh)", e.Status, e.Detail[0])
+		return fmt.Sprintf("%s (a tároló kódja: %02Xh)", e.Status, e.Detail[0])
 	}
 	return e.Status.String()
 }
@@ -113,14 +130,29 @@ func IsStatus(err error, s Status) bool {
 	return errors.As(err, &se) && se.Status == s
 }
 
+// Drive egy meghajtó a TVC-n (a HELLO-ból).
+type Drive struct {
+	ID    byte   // a DRIVE kérés azonosítója: 0 NanoSD, 1 USB, 2 PSRAM, 3 a TVC256k++ flash-e
+	Flags byte   // DriveWritable, DriveDirs, DriveStripsCas, DriveReady
+	Name  string // pl. "NanoSD", "USB"
+	About string // a kártya leírása, pl. "NanoSD Arduino fw v0.32"
+}
+
+// A Drive.Flags bitjei.
+const (
+	DriveWritable  byte = 0x01
+	DriveDirs      byte = 0x02
+	DriveStripsCas byte = 0x04 // olvasáskor levágja a .CAS fejlécet
+	DriveReady     byte = 0x80 // van benne adathordozó (SD kártya, pendrive)
+)
+
 // HelloInfo a HELLO válaszának adatai.
 type HelloInfo struct {
-	Version byte   // a TVC protokoll verziója
-	MaxMsg  int    // a legnagyobb üzenet (LEN), a PCnet TVC 0.1-ben 1024
-	Program string // a PCnet TVC verziója
-	SD      bool   // van-e SD kártya
-	NanoSD  string // a NanoSD firmware verziója
-	CopyMax int    // a TVC helyi másolásának legnagyobb mérete (byte)
+	Version byte    // a TVC protokoll verziója
+	MaxMsg  int     // a legnagyobb üzenet (LEN), a PCnet TVC-ben 1024
+	Program string  // a PCnet TVC verziója
+	CopyMax int     // a TVC helyi másolásának legnagyobb mérete (byte)
+	Drives  []Drive // a TVC meghajtói; a kiválasztott a HELLO után az első
 }
 
 // Entry egy LIST bejegyzés.
@@ -130,11 +162,38 @@ type Entry struct {
 	Size  uint32 // .CAS fájlnál a NanoSD a 128 byte-os fejlécet levonja
 }
 
+// Remote egy tároló a TVC oldalán, a PCnet protokoll műveleteivel. A
+// *Conn (a PCnet TVC, a NanoSD kártya) és a flash.Client (a TVCnet saját
+// flash-e, a weboldal API-ján) is ilyen; az xfer csomag ezen keresztül dolgozik.
+type Remote interface {
+	Pwd() (string, error)
+	Cd(path string) error
+	List() ([]Entry, error)
+	Mkdir(path string) error
+	Rmdir(path string) error
+	Delete(path string) error
+	ReadOpen(path string) (uint32, error)
+	Read() ([]byte, error)
+	ReadClose() (uint16, error)
+	WriteOpen(path string, overwrite bool, size uint32) error
+	MaxWrite() int
+	Write(data []byte) error
+	WriteClose() (uint16, error)
+	// Copy a tárolón belül; TooBig vagy NotSupported: a PC-nek kell másolnia.
+	Copy(src, dst string, overwrite bool) error
+	// StripsCas: olvasáskor levágja-e a .CAS fájl 128 byte-os fejlécét (a
+	// NanoSD igen, ezért a PC újraépíti).
+	StripsCas() bool
+	Bye() error
+	Close() error
+}
+
 // Conn egy kapcsolat a PCnet TVC-hez.
 type Conn struct {
 	nc      net.Conn
 	seq     byte
 	Info    HelloInfo
+	Drive   int // a kiválasztott meghajtó indexe az Info.Drives-ban (-1: nincs)
 	Timeout time.Duration // egy válasz legfeljebb ennyi ideig várat magára
 }
 
@@ -182,6 +241,37 @@ func dialOnce(addr string) (*Conn, error) {
 // Close bontja a kapcsolatot (BYE nélkül).
 func (c *Conn) Close() error {
 	return c.nc.Close()
+}
+
+// StripsCas: a kiválasztott meghajtó olvasáskor levágja-e a .CAS fejlécet
+// (a NanoSD és a TVC256k++ igen).
+func (c *Conn) StripsCas() bool {
+	if d := c.Current(); d != nil {
+		return d.Flags&DriveStripsCas != 0
+	}
+	return true
+}
+
+// Current a kiválasztott meghajtó (nil: a TVC-n nincs tároló).
+func (c *Conn) Current() *Drive {
+	if c.Drive < 0 || c.Drive >= len(c.Info.Drives) {
+		return nil
+	}
+	return &c.Info.Drives[c.Drive]
+}
+
+// SelectDrive a TVC egy meghajtóját választja (az Info.Drives indexe).
+func (c *Conn) SelectDrive(i int) error {
+	if i < 0 || i >= len(c.Info.Drives) {
+		return &StatusError{Op: OpDrive, Status: NotFound}
+	}
+	if c.Info.Version >= 2 {
+		if _, err := c.call(OpDrive, []byte{c.Info.Drives[i].ID}); err != nil {
+			return err
+		}
+	}
+	c.Drive = i
+	return nil
 }
 
 // ConnError: hálózati vagy protokollhiba; a kapcsolatot már nem érdemes
@@ -274,33 +364,69 @@ func (c *Conn) hello() error {
 	if err != nil {
 		return err
 	}
-	// protokoll verzió (1), MAXMSG (2), program (szöveg), SD (1), NanoSD (szöveg), másolás max (2)
+	short := errors.New("csonka HELLO válasz")
 	if len(d) < 3 {
-		return errors.New("csonka HELLO válasz")
+		return short
 	}
 	info := HelloInfo{Version: d[0], MaxMsg: int(binary.LittleEndian.Uint16(d[1:]))}
 	rest := d[3:]
 	if info.Program, rest, err = readText(rest); err != nil {
 		return err
 	}
-	if len(rest) < 1 {
-		return errors.New("csonka HELLO válasz")
-	}
-	info.SD = rest[0] != 0
-	if info.NanoSD, rest, err = readText(rest[1:]); err != nil {
-		return err
-	}
-	if len(rest) < 2 {
-		return errors.New("csonka HELLO válasz")
-	}
-	info.CopyMax = int(binary.LittleEndian.Uint16(rest))
-	if info.Version != Version {
-		return fmt.Errorf("a PCnet TVC protokoll verziója %d, ez a kliens a %d-t ismeri", info.Version, Version)
+	switch info.Version {
+	case 1:
+		// SD (1), NanoSD verzió (szöveg), másolás max (2): egy meghajtó, a NanoSD
+		if len(rest) < 1 {
+			return short
+		}
+		drv := Drive{ID: 0, Name: "NanoSD", Flags: DriveWritable | DriveDirs | DriveStripsCas}
+		if rest[0] != 0 {
+			drv.Flags |= DriveReady
+		}
+		if drv.About, rest, err = readText(rest[1:]); err != nil {
+			return err
+		}
+		if len(rest) < 2 {
+			return short
+		}
+		info.CopyMax = int(binary.LittleEndian.Uint16(rest))
+		if drv.About != "" {
+			info.Drives = []Drive{drv}
+		}
+	case 2:
+		// másolás max (2), a meghajtók száma (1), meghajtónként: azonosító,
+		// tulajdonságok, név (szöveg), leírás (szöveg)
+		if len(rest) < 3 {
+			return short
+		}
+		info.CopyMax = int(binary.LittleEndian.Uint16(rest))
+		n := int(rest[2])
+		rest = rest[3:]
+		for k := 0; k < n; k++ {
+			if len(rest) < 2 {
+				return short
+			}
+			drv := Drive{ID: rest[0], Flags: rest[1]}
+			if drv.Name, rest, err = readText(rest[2:]); err != nil {
+				return err
+			}
+			if drv.About, rest, err = readText(rest); err != nil {
+				return err
+			}
+			info.Drives = append(info.Drives, drv)
+		}
+	default:
+		return fmt.Errorf("a PCnet TVC protokoll verziója %d, ez a kliens az 1-est és a 2-est ismeri", info.Version)
 	}
 	if info.MaxMsg < 64 {
 		return fmt.Errorf("túl kicsi MAXMSG a HELLO-ban: %d", info.MaxMsg)
 	}
 	c.Info = info
+	// A HELLO után a TVC az első meghajtón áll.
+	c.Drive = -1
+	if len(info.Drives) > 0 {
+		c.Drive = 0
+	}
 	return nil
 }
 

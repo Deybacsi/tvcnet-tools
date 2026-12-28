@@ -32,11 +32,13 @@ program PCnet;
 
   A memória (a TRSE TVC programja a 19EFh-n kezdődik):
 
-  - a program és a pufferei (az üzenet és a válasz puffere egyenként kb.
-    1 KB) a fordítás után kb. 19EFh-4E50h (13,5 KB);
-  - a program vége (EndBlock19ef címke) és 7DBFh között a helyi másolás
-    (COPY) puffere (kb. 11,9 KB): ide olvassa be a TVC az egész fájlt,
-    mielőtt kiírja;
+  - a program a fordítás után kb. 19EFh-5D00h (kb. 16 KB). A CAS fájl
+    legfeljebb kb. 17,5 KB lehet, mert a TVCnet menüje a 7F00h-ig tud
+    betölteni; ezért a nagy pufferek nincsenek a programban, hanem fix címen:
+  - a program vége (EndBlock19ef címke) és 74AFh között a helyi másolás
+    (COPY) puffere: ide olvassa be a TVC az egész fájlt, mielőtt kiírja;
+  - 74F0h-75EFh: a legutóbbi NEXT darab (chunk), 75F0h-79F7h: a válasz (tx),
+    7A00h-7DFFh: az üzenet (msg);
   - 7E00h-7FFFh: a CRC táblázata (2 x 256 byte, induláskor számolja ki).
     A BASIC ezt a területet a program futása alatt nem használja, a
     szövegváltozói a 19EFh alatt vannak [kipróbálva freeTVC-ben].
@@ -55,14 +57,17 @@ program PCnet;
 */
 @use "../../unit/tvcnet"
 @use "../../unit/nanosd"
+@use "../../unit/card256"
+@use "../../unit/drives"
 @use "../../examples/console"
 
 var
 	// ----------------------------------------------------------------
 	// A PCnet protokoll állandói (docs/PCNET_PROTOKOLL.md)
 	// ----------------------------------------------------------------
-	// A PCnet protokoll verziója (nem azonos a TVCnet protokolljával).
-	const PROTO_VERSION : byte = 1;
+	// A PCnet protokoll verziója (nem azonos a TVCnet protokolljával). A 2-es
+	// verziótól több meghajtó van (HELLO, DRIVE).
+	const PROTO_VERSION : byte = 2;
 	// A legnagyobb üzenet (a LEN mező értéke). A HELLO válaszában megy a PC-nek.
 	const MAXMSG : integer = 1024;
 	// Egy READ válasz legfeljebb ennyi adatot hoz (MAXMSG - OP, SEQ, állapot).
@@ -76,6 +81,7 @@ var
 	// Műveletek (a kérés OP mezője)
 	const OP_HELLO : byte = $01;
 	const OP_BYE : byte = $02;
+	const OP_DRIVE : byte = $03;
 	const OP_PWD : byte = $10;
 	const OP_CD : byte = $11;
 	const OP_LIST : byte = $12;
@@ -101,6 +107,7 @@ var
 	const ST_NOT_OPEN : byte = $07;
 	const ST_BAD_NAME : byte = $08;
 	const ST_ABORTED : byte = $09;
+	const ST_READ_ONLY : byte = $0A;
 
 	// A nyitott fájl állapota
 	const FILE_NONE : byte = 0;
@@ -111,7 +118,13 @@ var
 	const TARGET_EXISTS : byte = $FC;
 
 	// A program verziója (a HELLO válaszában és a képernyőn)
-	progVersion : string = "0.1";
+	progVersion : string = "0.2";
+
+	// A meghajtók neve a HELLO-ban és a képernyőn (a Drives::KIND_... sorrendjében)
+	nameNano : string = "NanoSD";
+	nameUsb : string = "USB";
+	namePsram : string = "PSRAM";
+	nameC256 : string = "256k flash";
 
 	// ----------------------------------------------------------------
 	// Állapot
@@ -122,7 +135,7 @@ var
 	fileMode : byte = 0;      // FILE_NONE, FILE_READ vagy FILE_WRITE
 	abortPending : byte = 0;  // 1: ESC szakította meg az átvitelt, a következő fájlművelet ABORTED-et kap
 	listActive : byte = 0;    // 1: a NanoSD listázás közben van (csak ACK-ot vagy leállítást fogad)
-	havePending : byte = 0;   // 1: a NanoSD::Entry-ben egy még el nem küldött bejegyzés van
+	havePending : byte = 0;   // 1: a Drives::Entry-ben egy még el nem küldött bejegyzés van
 
 	// Az üzenet összerakása (feedChunk)
 	hdrHave : byte = 0;       // a LEN mezőből eddig megjött byte-ok (0-2)
@@ -130,11 +143,11 @@ var
 	msgNeed : integer = 0;    // a LEN értéke: ennyi byte kell még a LEN után
 	msgGot : integer = 0;     // ennyi jött meg belőle
 	msgPtr : pointer;         // ide kerül a következő byte
-	msg : array[1024] of byte;    // OP, SEQ, adat
+	msg : array[1024] of byte at $7A00;    // OP, SEQ, adat (fix címen, lásd fent)
 	idle : integer = 0;       // üres NEXT-ek száma egy félig vett üzenet közben
 
 	// A legutóbbi NEXT darab saját másolata (a SEND felülírja a TVCnet::Reply-t)
-	chunk : array[256] of byte;
+	chunk : array[256] of byte at $74F0;
 	chunkLen : byte = 0;
 	chunkPos : byte = 0;
 
@@ -149,7 +162,7 @@ var
 	ppLeft : integer = 0;
 
 	// A válasz: LEN (2), OP|80h, SEQ, ST, adat
-	tx : array[1032] of byte;
+	tx : array[1032] of byte at $75F0;
 	txp : pointer;            // ide kerül a következő adat byte
 	txLen : integer = 0;      // az adat hossza (ST után)
 
@@ -520,6 +533,7 @@ begin
 	if (Op = 0) then Console::Print("-");
 	if (Op = OP_HELLO) then Console::Print("PC kapcsolodott");
 	if (Op = OP_BYE) then Console::Print("PC kilepett");
+	if (Op = OP_DRIVE) then Console::Print("Meghajto valasztas");
 	if (Op = OP_PWD) then Console::Print("Konyvtar lekerdezese");
 	if (Op = OP_CD) then Console::Print("Konyvtarvaltas");
 	if (Op = OP_LIST) then Console::Print("Listazas");
@@ -529,6 +543,40 @@ begin
 	if (Op = OP_READ_OPEN) then Console::Print("Letoltes");
 	if (Op = OP_WRITE_OPEN) then Console::Print("Feltoltes");
 	if (Op = OP_COPY) then Console::Print("Masolas");
+end;
+
+
+/**
+Egy meghajtó neve (Drives::KIND_...).
+**/
+procedure printKind(Kind : byte);
+begin
+	if (Kind = Drives::KIND_NANOSD) then Console::Print(#nameNano);
+	if (Kind = Drives::KIND_USB) then Console::Print(#nameUsb);
+	if (Kind = Drives::KIND_PSRAM) then Console::Print(#namePsram);
+	if (Kind = Drives::KIND_C256FLASH) then Console::Print(#nameC256);
+end;
+
+
+/**
+A gépben talált tárolók egy sorban, pl. "Tarolo: NanoSD USB".
+**/
+procedure printDrives();
+var
+	i : byte;
+begin
+	if (Drives::Count = 0) then
+		Console::PrintLn("Nincs tarolo (NanoSD, TVC256k++)")
+	else
+	begin
+		Console::Print("Tarolo:");
+		for i := 0 to Drives::Count do
+		begin
+			Console::PutChar(32);
+			printKind(Drives::Kinds[i]);
+		end;
+		Console::NewLine();
+	end;
 end;
 
 
@@ -544,6 +592,7 @@ begin
 	Console::Print("TVCnet ");
 	printAddress();
 	Console::NewLine();
+	printDrives();
 	Console::NewLine();
 end;
 
@@ -715,8 +764,11 @@ var
 begin
 	n := TVCnet::StrLen(P);
 	putByte(n);
-	for k := 0 to n do
-		putByte(P[k]);
+	// A TRSE for ciklusa egyszer mindenképp lefut (0 to 0: 256-szor), ezért
+	// üres szövegnél (pl. NanoSD nélkül a verzió) kihagyjuk.
+	if (n <> 0) then
+		for k := 0 to n do
+			putByte(P[k]);
 end;
 
 
@@ -768,49 +820,49 @@ end;
 
 
 /**
-A NanoSD unit eredménye protokoll állapotként (a docs/PCNET_PROTOKOLL.md
-4.2 fejezete szerint).
+A Drives unit eredménye protokoll állapotként (a docs/PCNET_PROTOKOLL.md
+4.2 fejezete szerint). A tároló eredeti kódja a Drives::Raw-ban.
+(A régi neve maradt: az 1-es változat csak a NanoSD-t ismerte.)
 **/
-function mapNano(Nst : byte) : byte;
+function mapNano(Dst : byte) : byte;
 var
 	res : byte;
 begin
 	res := ST_IO_ERROR;
-	if (Nst = NanoSD::OK) then
+	if (Dst = Drives::OK) then
 		res := ST_OK;
-	if (Nst = NanoSD::ST_NO_SD) then
-		res := ST_NO_SD;
-	// 82h: nincs ilyen fájl, 8Dh: nincs ilyen könyvtár, 98h: a törlendő fájl nincs meg
-	if (Nst = NanoSD::ST_FILE_NOT_FOUND) then
+	if (Dst = Drives::NOT_FOUND) then
 		res := ST_NOT_FOUND;
-	if (Nst = $8D) then
-		res := ST_NOT_FOUND;
-	if (Nst = $98) then
-		res := ST_NOT_FOUND;
-	// 94h: a könyvtárat nem sikerült létrehozni (a leggyakoribb ok: már van)
-	if (Nst = $94) then
+	if (Dst = Drives::EXISTS) then
 		res := ST_EXISTS;
+	// Nincs ilyen tároló, kártya, SD vagy pendrive
+	if (Dst = Drives::NO_MEDIA) then
+		res := ST_NO_SD;
+	if (Dst = Drives::BAD_NAME) then
+		res := ST_BAD_NAME;
+	if (Dst = Drives::READ_ONLY) then
+		res := ST_READ_ONLY;
 	mapNano := res;
 end;
 
 
 /**
-Válasz a NanoSD eredménye alapján; IO_ERROR-nál az adat a NanoSD kódja.
+Válasz a Drives eredménye alapján; IO_ERROR-nál az adat a tároló saját kódja.
 **/
-procedure replyNano(Nst : byte);
+procedure replyNano(Dst : byte);
 var
 	s : byte;
 begin
-	s := mapNano(Nst);
+	s := mapNano(Dst);
 	replyBegin(s);
 	if (s = ST_IO_ERROR) then
-		putByte(Nst);
+		putByte(Drives::Raw);
 	sendReply();
 end;
 
 
 // =====================================================================
-// A NanoSD állapota
+// A tároló állapota
 // =====================================================================
 
 /**
@@ -819,21 +871,21 @@ A nyitott fájl lezárása (ha van).
 procedure closeFile();
 begin
 	if (fileMode = FILE_READ) then
-		NanoSD::CloseRead();
+		Drives::CloseRead();
 	if (fileMode = FILE_WRITE) then
-		NanoSD::CloseWrite();
+		Drives::CloseWrite();
 	fileMode := FILE_NONE;
 end;
 
 
 /**
 Egy félbehagyott listázás leállítása: amíg a NanoSD listáz, más parancsot
-nem fogad.
+nem fogad (a TVC256k++ egy könyvtár kezelőt tart nyitva).
 **/
 procedure stopList();
 begin
 	if (listActive = 1) then
-		NanoSD::ListStop();
+		Drives::ListStop();
 	listActive := 0;
 	havePending := 0;
 end;
@@ -843,32 +895,33 @@ end;
 Egy írásra szánt fájl előkészítése és létrehozása (WRITE_OPEN, COPY).
 Over = 0: ha már van ilyen, TARGET_EXISTS. Over = 1: a régit előbb töröljük,
 mert a NanoSD egy létező fájlba írva a végéhez fűzne.<br/>
-A létezést megnyitással nézzük; a NanoSD ilyenkor a ".CAS" végű nevet is
-kipróbálja, de a név itt mindig ponttal végződik (NeedDot), így ez nem zavar.<br/>
-NanoSD::OK, ha a fájl írásra nyitva van; különben TARGET_EXISTS vagy a
-NanoSD hibakódja.
+A létezést megnyitással nézzük; a NanoSD és a TVC256k++ ilyenkor a ".CAS"
+végű nevet is kipróbálja, de a név itt mindig ponttal végződik (NeedDot),
+így ez nem zavar.<br/>
+Drives::OK, ha a fájl írásra nyitva van; különben TARGET_EXISTS vagy a
+Drives hibakódja.
 **/
 function prepareTarget(P : pointer; Over : byte) : byte;
 var
 	st, res : byte;
 begin
-	res := NanoSD::OK;
+	res := Drives::OK;
 	if (Over = 0) then
 	begin
-		st := NanoSD::OpenRead(P);
-		if (st = NanoSD::OK) then
+		st := Drives::OpenRead(P);
+		if (st = Drives::OK) then
 		begin
-			NanoSD::CloseRead();
+			Drives::CloseRead();
 			res := TARGET_EXISTS;
 		end
 		else
-		if (st <> NanoSD::ST_FILE_NOT_FOUND) then
+		if (st <> Drives::NOT_FOUND) then
 			res := st;
 	end
 	else
-		NanoSD::Delete(P);
-	if (res = NanoSD::OK) then
-		res := NanoSD::Create(P, NanoSD::TYPE_RAW);
+		Drives::Delete(P);
+	if (res = Drives::OK) then
+		res := Drives::Create(P);
 	prepareTarget := res;
 end;
 
@@ -894,11 +947,28 @@ end;
 // =====================================================================
 
 /**
-HELLO: protokoll verzió (1) -> protokoll verzió (1), MAXMSG (2), a program
-verziója (szöveg), SD van-e (1), a NanoSD firmware verziója (szöveg), a
-helyi másolás legnagyobb mérete (2).
+Egy meghajtó neve a válaszba (szöveg).
+**/
+procedure putKindName(Kind : byte);
+begin
+	if (Kind = Drives::KIND_NANOSD) then putText(#nameNano);
+	if (Kind = Drives::KIND_USB) then putText(#nameUsb);
+	if (Kind = Drives::KIND_PSRAM) then putText(#namePsram);
+	if (Kind = Drives::KIND_C256FLASH) then putText(#nameC256);
+end;
+
+
+/**
+HELLO: protokoll verzió (1) -> protokoll verzió (1, most 2), MAXMSG (2), a
+program verziója (szöveg), a helyi másolás legnagyobb mérete (2), a
+meghajtók száma (1), és meghajtónként: azonosító (1, a Drives::KIND_...),
+tulajdonságok (1: b0 írható, b1 vannak könyvtárak, b2 olvasáskor levágja a
+.CAS fejlécet, b7 van benne adathordozó), név (szöveg), a kártya leírása
+(szöveg). A kiválasztott meghajtó ezután az első.
 **/
 procedure opHello();
+var
+	i, kind, fl : byte;
 begin
 	closeFile();
 	stopList();
@@ -907,13 +977,29 @@ begin
 		replySimple(ST_BAD_REQUEST)
 	else
 	begin
+		if (Drives::Count <> 0) then
+			Drives::Select(Drives::Kinds[0]);
 		replyBegin(ST_OK);
 		putByte(PROTO_VERSION);
 		putWord(MAXMSG);
 		putText(#progVersion);
-		putByte(NanoSD::SdPresent());
-		putText(#NanoSD::Version);
 		putWord(copyMax);
+		putByte(Drives::Count);
+		if (Drives::Count <> 0) then
+			for i := 0 to Drives::Count do
+			begin
+				kind := Drives::Kinds[i];
+				putByte(kind);
+				fl := Drives::Flags(kind);
+				if (Drives::Ready(kind) = 1) then
+					fl := fl | $80;
+				putByte(fl);
+				putKindName(kind);
+				if (kind = Drives::KIND_NANOSD) then
+					putText(#NanoSD::Version)
+				else
+					putText(#Card256::Version);
+			end;
 		sendReply();
 		connected := 1;
 		setLast(OP_HELLO, ST_OK, 0);
@@ -939,14 +1025,35 @@ end;
 
 
 /**
+DRIVE: meghajtó (1, a HELLO-ban kapott azonosító) -> adat nélkül. A nyitott
+fájl és a lista lezárul. NOT_FOUND: nincs ilyen a gépben.
+**/
+procedure opDrive();
+var
+	st : byte;
+begin
+	closeFile();
+	stopList();
+	if (reqLen <> 1) then
+		st := ST_BAD_REQUEST
+	else
+		st := mapNano(Drives::Select(rq[0]));
+	replySimple(st);
+	lastPath[0] := 0;
+	setLast(OP_DRIVE, st, 0);
+	drawScreen();
+end;
+
+
+/**
 PWD: az aktuális könyvtár (szöveg).
 **/
 procedure opPwd();
 var
 	st : byte;
 begin
-	st := NanoSD::Pwd(#pwdBuf);
-	if (st = NanoSD::OK) then
+	st := Drives::Pwd(#pwdBuf);
+	if (st = Drives::OK) then
 	begin
 		replyBegin(ST_OK);
 		putText(#pwdBuf);
@@ -975,13 +1082,13 @@ begin
 	if (res = ST_OK) then
 	begin
 		if (reqOp = OP_CD) then
-			st := NanoSD::ChDir(#pathBuf);
+			st := Drives::ChDir(#pathBuf);
 		if (reqOp = OP_MKDIR) then
-			st := NanoSD::MkDir(#pathBuf);
+			st := Drives::MkDir(#pathBuf);
 		if (reqOp = OP_RMDIR) then
-			st := NanoSD::RmDir(#pathBuf);
+			st := Drives::RmDir(#pathBuf);
 		if (reqOp = OP_DELETE) then
-			st := NanoSD::Delete(#pathBuf);
+			st := Drives::Delete(#pathBuf);
 		replyNano(st);
 		res := mapNano(st);
 	end
@@ -1017,14 +1124,14 @@ begin
 		if (mode = 0) then
 		begin
 			stopList();
-			st := NanoSD::ListFirst();
-			if (st = NanoSD::OK) then
+			st := Drives::ListFirst();
+			if (st = Drives::OK) then
 			begin
 				listActive := 1;
 				havePending := 1;
 			end
 			else
-			if (st <> NanoSD::END_OF_LIST) then
+			if (st <> Drives::END_OF_LIST) then
 				err := mapNano(st);
 		end
 		else
@@ -1049,12 +1156,12 @@ begin
 		while ((havePending = 1) and (count < LIST_PAGE)) do
 		begin
 			for k := 0 to 17 do
-				putByte(NanoSD::Entry[k]);
+				putByte(Drives::Entry[k]);
 			inc(count);
-			st := NanoSD::ListNext();
-			if (st <> NanoSD::OK) then
+			st := Drives::ListNext();
+			if (st <> Drives::OK) then
 			begin
-				// END_OF_LIST: a NanoSD befejezte; hiba: a lista itt véget ér
+				// END_OF_LIST: a tároló befejezte; hiba: a lista itt véget ér
 				havePending := 0;
 				listActive := 0;
 			end;
@@ -1084,22 +1191,22 @@ begin
 		res := ST_BAD_REQUEST;
 	if (res = ST_OK) then
 	begin
-		st := NanoSD::OpenRead(#pathBuf);
+		st := Drives::OpenRead(#pathBuf);
 		res := mapNano(st);
-		if (st = NanoSD::OK) then
+		if (st = Drives::OK) then
 		begin
 			replyBegin(ST_OK);
-			putByte(NanoSD::FileSize[0]);
-			putByte(NanoSD::FileSize[1]);
-			putByte(NanoSD::FileSize[2]);
-			putByte(NanoSD::FileSize[3]);
+			putByte(Drives::FileSize[0]);
+			putByte(Drives::FileSize[1]);
+			putByte(Drives::FileSize[2]);
+			putByte(Drives::FileSize[3]);
 			sendReply();
 			fileMode := FILE_READ;
 			abortPending := 0;
 			crc := 0;
 			setLast(OP_READ_OPEN, ST_OK, 1);
-			drawTransfer(OP_READ_OPEN, #NanoSD::FileSize);
-			progStart(#NanoSD::FileSize);
+			drawTransfer(OP_READ_OPEN, #Drives::FileSize);
+			progStart(#Drives::FileSize);
 		end
 		else
 			replyNano(st);
@@ -1119,12 +1226,13 @@ end;
 
 /**
 READ: a következő darab (legfeljebb READ_ROOM byte); üres adat: vége.
-A NanoSD 64 byte-os darabokat ad, ezért amíg 64 byte még befér, kérünk.
+A tároló darabokban ad (NanoSD: 64, TVC256k++: 240 byte), ezért amíg egy
+egész darab még befér, kérünk.
 **/
 procedure opRead();
 var
 	k, eof : byte;
-	room : integer;
+	room, chunkMax : integer;
 	start : pointer;
 begin
 	if (fileMode <> FILE_READ) then
@@ -1134,10 +1242,11 @@ begin
 		replyBegin(ST_OK);
 		start := txp;
 		room := READ_ROOM;
+		chunkMax := Drives::ReadMax();
 		eof := 0;
-		while ((room >= 64) and (eof = 0)) do
+		while ((room >= chunkMax) and (eof = 0)) do
 		begin
-			k := NanoSD::ReadChunk(txp);
+			k := Drives::ReadChunk(txp);
 			if (k = 0) then
 				eof := 1
 			else
@@ -1163,7 +1272,7 @@ begin
 		replyNotOpen()
 	else
 	begin
-		NanoSD::CloseRead();
+		Drives::CloseRead();
 		fileMode := FILE_NONE;
 		replyBegin(ST_OK);
 		putWord(crc);
@@ -1195,7 +1304,7 @@ begin
 		sizeBuf[2] := pp[3];
 		sizeBuf[3] := pp[4];
 		st := prepareTarget(#pathBuf, over);
-		if (st = NanoSD::OK) then
+		if (st = Drives::OK) then
 		begin
 			fileMode := FILE_WRITE;
 			abortPending := 0;
@@ -1231,12 +1340,12 @@ end;
 
 
 /**
-WRITE: adat; a NanoSD-re 64 byte-os darabokban megy.
+WRITE: adat; a tárolóra darabokban megy (NanoSD: 64, TVC256k++: 240 byte).
 **/
 procedure opWrite();
 var
 	st, n : byte;
-	left : integer;
+	left, chunkMax : integer;
 	p : pointer;
 begin
 	if (fileMode <> FILE_WRITE) then
@@ -1245,15 +1354,16 @@ begin
 	begin
 		p := rq;
 		left := reqLen;
-		st := NanoSD::OK;
-		while ((left <> 0) and (st = NanoSD::OK)) do
+		chunkMax := Drives::WriteMax();
+		st := Drives::OK;
+		while ((left <> 0) and (st = Drives::OK)) do
 		begin
-			if (left > 64) then
-				n := 64
+			if (left > chunkMax) then
+				n := lo(chunkMax)
 			else
-				n := left;
-			st := NanoSD::Write(p, n);
-			if (st = NanoSD::OK) then
+				n := lo(left);
+			st := Drives::Write(p, n);
+			if (st = Drives::OK) then
 			begin
 				crcAdd(p, n);
 				p := p + n;
@@ -1277,9 +1387,9 @@ begin
 		replyNotOpen()
 	else
 	begin
-		st := NanoSD::CloseWrite();
+		st := Drives::CloseWrite();
 		fileMode := FILE_NONE;
-		if (st = NanoSD::OK) then
+		if (st = Drives::OK) then
 		begin
 			replyBegin(ST_OK);
 			putWord(crc);
@@ -1304,7 +1414,7 @@ másolat is betölthető .CAS fájl lesz.
 procedure opCopy();
 var
 	st, res, over, n, isCas : byte;
-	size, got, hdrN, left : integer;
+	size, got, hdrN, left, chunkMax : integer;
 	p : pointer;
 begin
 	closeFile();
@@ -1318,8 +1428,8 @@ begin
 	if (res = ST_OK) then
 	begin
 		over := pp[0];
-		st := NanoSD::OpenRead(#pathBuf);
-		if (st <> NanoSD::OK) then
+		st := Drives::OpenRead(#pathBuf);
+		if (st <> Drives::OK) then
 		begin
 			res := mapNano(st);
 			replyNano(st);
@@ -1330,16 +1440,16 @@ begin
 			hdrN := 0;
 			if (isCas = 1) then
 				hdrN := 128;
-			size := NanoSD::FileSize[1];
-			size := size * 256 + NanoSD::FileSize[0];
-			if ((NanoSD::FileSize[2] <> 0) or (NanoSD::FileSize[3] <> 0)) then
+			size := Drives::FileSize[1];
+			size := size * 256 + Drives::FileSize[0];
+			if ((Drives::FileSize[2] <> 0) or (Drives::FileSize[3] <> 0)) then
 				res := ST_TOO_BIG
 			else
 			if (size > copyMax - hdrN) then
 				res := ST_TOO_BIG;
 			if (res <> ST_OK) then
 			begin
-				NanoSD::CloseRead();
+				Drives::CloseRead();
 				replySimple(res);
 			end
 			else
@@ -1358,19 +1468,19 @@ begin
 				// Beolvasás; a .CAS fejléce helyét kihagyjuk, később töltjük ki.
 				p := copyStart + hdrN;
 				got := 0;
-				n := NanoSD::ReadChunk(p);
+				n := Drives::ReadChunk(p);
 				while (n <> 0) do
 				begin
 					p := p + n;
 					got := got + n;
 					progAdd(n);
-					// A NanoSD a megadott méretnél többet nem ad; ez csak védelem.
+					// A tároló a megadott méretnél többet nem ad; ez csak védelem.
 					if (got > size) then
 						n := 0
 					else
-						n := NanoSD::ReadChunk(p);
+						n := Drives::ReadChunk(p);
 				end;
-				NanoSD::CloseRead();
+				Drives::CloseRead();
 
 				if (isCas = 1) then
 				begin
@@ -1388,25 +1498,26 @@ begin
 				end;
 
 				st := prepareTarget(#path2Buf, over);
-				if (st = NanoSD::OK) then
+				if (st = Drives::OK) then
 				begin
 					p := copyStart;
 					left := got + hdrN;
-					while ((left <> 0) and (st = NanoSD::OK)) do
+					chunkMax := Drives::WriteMax();
+					while ((left <> 0) and (st = Drives::OK)) do
 					begin
-						if (left > 64) then
-							n := 64
+						if (left > chunkMax) then
+							n := lo(chunkMax)
 						else
-							n := left;
-						st := NanoSD::Write(p, n);
+							n := lo(left);
+						st := Drives::Write(p, n);
 						p := p + n;
 						left := left - n;
 						progAdd(n);
 					end;
-					if (st = NanoSD::OK) then
-						st := NanoSD::CloseWrite()
+					if (st = Drives::OK) then
+						st := Drives::CloseWrite()
 					else
-						NanoSD::CloseWrite();
+						Drives::CloseWrite();
 				end;
 				if (st = TARGET_EXISTS) then
 				begin
@@ -1451,6 +1562,9 @@ begin
 	else
 	if (reqOp = OP_BYE) then
 		opBye()
+	else
+	if (reqOp = OP_DRIVE) then
+		opDrive()
 	else
 	if (reqOp = OP_PWD) then
 		opPwd()
@@ -1646,14 +1760,14 @@ begin
 	// A 2-es sebesség a leggyorsabb (lásd README, Sebesség).
 	TVCnet::Speed := TVCnet::SPEED_FAST;
 
-	// A helyi másolás puffere: a program végétől (EndBlock19ef) a CRC
-	// táblázatig (7E00h). A végén 64 byte tartalék, mert a NanoSD egy darabot
-	// (64 byte) egyben ad.
+	// A helyi másolás puffere: a program végétől (EndBlock19ef) a fix címen
+	// álló pufferekig (74F0h). A végén 64 byte tartalék (védelem; a tároló a
+	// fájl méreténél többet nem ad).
 	asm("
 	ld hl,EndBlock19ef      ;keep
 	ld [copyStart],hl       ;keep
 	ex de,hl
-	ld hl,$7E00-64          ;keep; a CRC táblázat eleje - 64
+	ld hl,$74F0-64          ;keep; a chunk puffer eleje - 64
 	or a
 	sbc hl,de
 	ld [copyMax],hl         ;keep
@@ -1676,11 +1790,9 @@ begin
 		Console::PrintLn("a LISTEN a 3-as protokolltol van.");
 		return();
 	end;
-	if (NanoSD::Detect() <> NanoSD::OK) then
-	begin
-		Console::PrintLn("Nincs NanoSD kartya.");
-		return();
-	end;
+	// A tárolók: NanoSD, TVC256k++. Tároló nélkül is fut: a PC kapcsolódhat,
+	// a fájlműveletek NO_SD-t kapnak.
+	Drives::Detect();
 
 	lastPath[0] := 0;
 	while (quit = 0) do

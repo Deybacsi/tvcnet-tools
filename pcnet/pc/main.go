@@ -30,13 +30,14 @@ import (
 	"golang.org/x/term"
 
 	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/discover"
+	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/flash"
 	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/names"
 	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/proto"
 	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/tui"
 	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/xfer"
 )
 
-const usage = `PCnet: fájlkezelő a PC és a TVC NanoSD kártyája között (TVCnet).
+const usage = `PCnet: fájlkezelő a PC, a TVC NanoSD kártyája és a TVCnet flash-e között.
 
 Használat:
   pcnet [kapcsolók]                       terminálos felület
@@ -56,6 +57,14 @@ Alparancsok:
 Kapcsolók (az argumentumok előtt):
   --host CÍM[:PORT]  a TVCnet címe (alapból a PCNET_HOST, vagy keresés);
                      a port alapból 6464
+  --drive MEGHAJTÓ   a TVC melyik tárolója: nanosd, usb (TVC256k++
+                     pendrive), psram, "256k flash" (ez kettő csak
+                     olvasható); alapból az első, amit a TVC talált.
+                     --drive flash: a TVCnet saját flash-e (a weboldalán át;
+                     a TVC-n nem kell futnia semminek). Egy mappa 8.3-as
+                     nevekkel: ls, put, get, rm, cp, mv
+  --http CÍM[:PORT]  a TVCnet weboldala a flash-hez (alapból a --host gépe,
+                     a 80-as port)
   -f                 a létező célt kérdés nélkül felülírja
   -r                 könyvtár a tartalmával
 
@@ -71,12 +80,16 @@ Kilépési kód: 0 rendben, 1 hiba (egy kihagyott fájl is), 2 hibás parancssor
 // options a kapcsolók értéke.
 type options struct {
 	host      string
+	http      string
+	drive     string
 	overwrite bool
 	recursive bool
 }
 
 func (o *options) register(fs *flag.FlagSet) {
 	fs.StringVar(&o.host, "host", o.host, "a TVCnet címe (CÍM[:PORT])")
+	fs.StringVar(&o.http, "http", o.http, "a TVCnet weboldala (CÍM[:PORT]) a flash-hez")
+	fs.StringVar(&o.drive, "drive", o.drive, "tvc vagy flash")
 	fs.BoolVar(&o.overwrite, "f", o.overwrite, "felülírás kérdés nélkül")
 	fs.BoolVar(&o.recursive, "r", o.recursive, "könyvtár a tartalmával")
 }
@@ -109,7 +122,7 @@ func run(args []string) int {
 	}
 	args = global.Args()
 	if len(args) == 0 {
-		if err := tui.Run(tui.Options{Host: hostWithPort(opts.host)}); err != nil {
+		if err := tui.Run(tui.Options{Host: hostWithPort(opts.host), HTTP: opts.http}); err != nil {
 			fmt.Fprintln(os.Stderr, "pcnet:", err)
 			return 1
 		}
@@ -177,18 +190,55 @@ func findAddr(host string) (string, error) {
 
 // connect kapcsolódik, és egy munkamenetet ad a CLI visszahívásaival.
 func connect(opts *options) (*xfer.Session, error) {
-	addr, err := findAddr(opts.host)
-	if err != nil {
-		return nil, err
+	var remote proto.Remote
+	switch opts.drive {
+	case "flash":
+		host := opts.http
+		if host == "" {
+			addr, err := findAddr(opts.host)
+			if err != nil {
+				return nil, err
+			}
+			host = flash.HostOf(addr)
+		}
+		remote = flash.New(host)
+	default:
+		addr, err := findAddr(opts.host)
+		if err != nil {
+			return nil, err
+		}
+		// Egy előző parancs bontása után a TVC-nek kell egy kis idő, amíg újra vár.
+		c, err := proto.Dial(addr, 15*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("kapcsolódás (%s): %w", addr, err)
+		}
+		// --drive: a TVC egy meghajtója a neve szerint (nanosd, usb, psram,
+		// "256k flash"); üres vagy "tvc": az első
+		if opts.drive != "" && !strings.EqualFold(opts.drive, "tvc") {
+			idx := -1
+			var known []string
+			for i, d := range c.Info.Drives {
+				known = append(known, strings.ToLower(d.Name))
+				if strings.EqualFold(d.Name, opts.drive) {
+					idx = i
+				}
+			}
+			if idx < 0 {
+				c.Bye()
+				c.Close()
+				return nil, fmt.Errorf("--drive %s: nincs ilyen meghajtó a TVC-n (van: %s, és a flash)", opts.drive,
+					strings.Join(known, ", "))
+			}
+			if err := c.SelectDrive(idx); err != nil {
+				c.Close()
+				return nil, err
+			}
+		}
+		remote = c
 	}
-	// Egy előző parancs bontása után a TVC-nek kell egy kis idő, amíg újra vár.
-	c, err := proto.Dial(addr, 15*time.Second)
+	s, err := xfer.New(remote)
 	if err != nil {
-		return nil, fmt.Errorf("kapcsolódás (%s): %w", addr, err)
-	}
-	s, err := xfer.New(c)
-	if err != nil {
-		c.Close()
+		remote.Close()
 		return nil, err
 	}
 	s.Overwrite = opts.overwrite

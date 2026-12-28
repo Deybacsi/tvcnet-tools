@@ -282,8 +282,38 @@ end;
 
 
 /**
+A kártyahelyek névtáblájában keresi a "NANOSD" bejegyzést. Az operációs
+rendszer induláskor minden kártya ROM fejlécéből (MOPS, a név hossza, a név)
+kitölti a slot bejegyzését: 0040h + 30h * slot, első byte a név hossza (FFh:
+üres hely), utána a név [kipróbálva freeTVC-ben, 1.2 és 2.2 ROM]. A kártya
+portja (slot + 1) * 16, vagy 0, ha nincs ilyen bejegyzés.
+**/
+function findSlot() : byte;
+var
+	slot, res : byte;
+	e : pointer;
+begin
+	res := 0;
+	e := $0040;
+	for slot := 0 to 4 do
+	begin
+		if (res = 0) then
+			if ((e[0] = 6) and (e[1] = $4E)) then                  // 6, "N"
+				if ((e[2] = $41) and (e[3] = $4E)) then            // "AN"
+					if ((e[4] = $4F) and (e[5] = $53)) then        // "OS"
+						if (e[6] = $44) then                       // "D"
+							res := (slot + 1) * 16;
+		e := e + $30;
+	end;
+	findSlot := res;
+end;
+
+
+/**
 Megkeresi a NanoSD-t. OK, ha megvan (a Port és a Version be van állítva),
-különben NO_CARD. Ha a Port már be van állítva (pl. kézzel), csak ellenőriz.
+különben NO_CARD. Ha a Port már be van állítva (pl. kézzel), csak ellenőriz.<br/>
+Először a magnó átirányításból (0B05h) veszi a slotot. Ha azt egy másik
+kártya (pl. egy TVC256k++) vette el, a kártyahelyek névtáblájában keresi.
 **/
 function Detect() : byte;
 var
@@ -296,6 +326,9 @@ begin
 		// (A TRSE-ben a bitenkénti ÉS a '&', az 'and' logikai művelet.)
 		if ((redirect & $80) <> 0) then
 			Port := ((redirect & 3) + 1) * 16;
+		// A 0B05h egy másik kártyáé is lehet: ha az a slot nem a NanoSD-é, a névtábla dönt.
+		if (findSlot() <> 0) then
+			Port := findSlot();
 	end;
 	if (Port <> 0) then
 	begin

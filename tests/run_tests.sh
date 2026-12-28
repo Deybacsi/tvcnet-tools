@@ -83,7 +83,7 @@ import sys
 mem = open(sys.argv[1], "rb").read()
 s = int(sys.argv[2])
 r = mem[s * 8:s * 8 + 8]
-want = bytes([0, 3]) + r[2:3] + bytes([0, 254, 1]) + r[6:7] + bytes([0xA5])  # 3: a LISTEN-es protokoll
+want = bytes([0, 5]) + r[2:3] + bytes([0, 254, 1]) + r[6:7] + bytes([0xA5])  # 5: az INFO parancsos protokoll
 print("ok" if r == want else "kapott " + r.hex(" ") + " (PING állapot, verzió, ismétlés, ECHO állapot, hossz, egyezik, ismétlés, A5)")
 EOF
 )
@@ -159,7 +159,7 @@ def check(name, ok, detail):
     print(f"{name}: {'rendben' if ok else 'HIBA ' + detail}")
     bad |= not ok
 
-check("LISTEN: PING, 3-as protokoll", r[0] == 0 and r[1] == 3, f"állapot {r[0]:02X}, verzió {r[1]}")
+check("LISTEN: PING, legalább 3-as protokoll", r[0] == 0 and r[1] >= 3, f"állapot {r[0]:02X}, verzió {r[1]}")
 check("LISTEN indul", r[2] == 0, f"{r[2]:02X}")
 check("LISTEN: a kliens adata megjött", r[3] == 3 and r[4] == 9 and mem[0x100:0x109] == b"hello TVC",
       f"állapot {r[3]:02X}, {r[4]} byte, {mem[0x100:0x109]!r}")
@@ -214,6 +214,100 @@ check("NanoSD: a .CAS a kártyán byte-ra pontosan", prog.exists() and prog.read
       f"{prog.read_bytes()[:8].hex(' ') if prog.exists() else 'nincs'}")
 check("NanoSD: a kártya végállapota", not (sd / "TESZT" / "TORLES.BIN").exists() and not (sd / "TESZT" / "URES").exists(),
       f"{sorted(str(p.relative_to(sd)) for p in sd.rglob('*'))}")
+sys.exit(1 if bad else 0)
+EOF
+
+# --- TVCflash: a TVCnet saját fájltárolója ------------------------------------
+# A freeTVC a FREETVC_TVCNET_FLASH mappát adja a TVCnet flash-éül (ehhez a
+# freeTVC-ben helyi, nem commitolt kiegészítés kell: host_tape.cpp FolderFiles,
+# és a 4-es protokollú firmware). Előre benne: README.TXT.
+mkdir -p "$work/flash"
+printf 'hello\n' >"$work/flash/README.TXT"
+build tvcflash
+FREETVC_TVCNET_FLASH="$work/flash" run tvcflash
+python3 -I - "$work/tvcflash.mem" "$work/flash" <<'EOF' || failed=1
+import pathlib, sys
+mem = open(sys.argv[1], "rb").read()
+flash = pathlib.Path(sys.argv[2])
+r = mem[:0x40]
+bad = False
+
+def check(name, ok, detail):
+    global bad
+    print(f"TVCflash: {name}: {'rendben' if ok else 'HIBA ' + detail}")
+    bad |= not ok
+
+data = bytes(((i & 255) * 7 + 3) & 255 for i in range(300))
+check("felismerés", r[0] == 0 and r[1] == 1, r[0:2].hex(" "))
+check("írás két darabban", r[2:6] == bytes(4), r[2:6].hex(" "))
+check("visszaolvasás", r[6] == 0 and r[7:11] == bytes([44, 1, 0, 0]) and r[11:13] == bytes([44, 1]) and r[13] == 1,
+      r[6:14].hex(" "))
+f = flash / "ADAT.BIN"
+check("a fájl a tárolóban", f.exists() and f.read_bytes() == data, str(f.exists()))
+names = [mem[0x400 + 17 * i:0x400 + 17 * i + 12].decode("latin-1").strip() for i in range(r[0x0E])]
+check("lista", names == ["ADAT.BIN", "README.TXT", "TORLES.BIN"], str(names))
+check("törlés, hiányzó fájl, rossz név", r[0x0F] == 0 and r[0x10] == 0x82 and r[0x11] == 0x82 and r[0x12] == 0x41,
+      r[0x0F:0x13].hex(" "))
+check("Pwd, ChDir", r[0x13] == 0 and r[0x14] == 0 and r[0x15] == 0x8D, r[0x13:0x16].hex(" "))
+check("lapozott lista (22 fájl)", r[0x16] == 0 and r[0x17] == 22, r[0x16:0x18].hex(" "))
+check("a tároló végállapota", not (flash / "TORLES.BIN").exists() and len(list(flash.iterdir())) == 22,
+      str(sorted(p.name for p in flash.iterdir())))
+sys.exit(1 if bad else 0)
+EOF
+
+# --- Card256: a TVC256k++ tárolói, és a NanoSD a névtáblából -------------------
+# A NanoSD a 0., a TVC256k++ a 3. slotban: a magnó átirányítást a TVC256k++
+# veszi el, így a NanoSD::Detect() csak a névtáblából találhatja meg. A pendrive
+# és a kártya flash-e egy-egy mappa (a flash-t a freeTVC littlefs képpé
+# csomagolja); a pillanatkép után is meg kell adni őket.
+mkdir -p "$work/c256usb" "$work/c256sd" "$work/c256flash/games"
+printf 'hello\n' >"$work/c256usb/README.TXT"
+printf 'a' >"$work/c256flash/one.cas"
+printf 'b' >"$work/c256flash/two.bin"
+printf 'c' >"$work/c256flash/games/x.bin"
+"$headless" --preset 64k+-2.2 --nanosd 0 --nanosd-sd "$work/c256sd" --card256 3 --card256-usb "$work/c256usb" \
+    --card256-flash "$work/c256flash" --key ESC@500:10 --frames 900 --save-snapshot "$work/boot_c256.tvcs" >/dev/null 2>&1
+build card256
+done_addr=$(sed -n 's/^al  \$\([0-9a-fA-F]*\) \.test_done$/\1/p' "$here/card256.sym")
+printf 'bload "%s" 19ef\nbreak %s\ng 1a03\nbsave "%s" 7000 7fff\nquit\n' \
+    "$here/card256.bin" "$done_addr" "$work/card256.mem" >"$work/card256.mon"
+timeout 300 "$headless" --snapshot "$work/boot_c256.tvcs" --card256-usb "$work/c256usb" \
+    --card256-flash "$work/c256flash" --moncommands "$work/card256.mon" >"$work/card256.out" 2>&1 \
+    || { cat "$work/card256.out"; exit 1; }
+python3 -I - "$work/card256.mem" "$work/c256usb" <<'EOF' || failed=1
+import pathlib, sys
+mem = open(sys.argv[1], "rb").read()
+usb = pathlib.Path(sys.argv[2])
+r = mem[:0x40]
+bad = False
+
+def check(name, ok, detail):
+    global bad
+    print(f"Card256: {name}: {'rendben' if ok else 'HIBA ' + detail}")
+    bad |= not ok
+
+data = bytes(((i & 255) * 5 + 1) & 255 for i in range(300))
+check("felismerés (3. slot, pendrive, flash)", r[0:4] == bytes([0, 0x40, 1, 1]), r[0:4].hex(" "))
+check("Pwd, MkDir, ChDir", r[4:7] == bytes(3) and mem[0x100:0x102] == b"/\0", r[4:7].hex(" "))
+check("írás két darabban", r[7:11] == bytes(4), r[7:11].hex(" "))
+check("visszaolvasás", r[0x0B] == 0 and r[0x0C:0x10] == bytes([44, 1, 0, 0]) and r[0x10:0x12] == bytes([44, 1])
+      and r[0x12] == 1 and r[0x13] == 0, r[0x0B:0x14].hex(" "))
+f = usb / "TESZT" / "ADAT.BIN"
+check("a fájl a pendrive-on", f.exists() and f.read_bytes() == data, str(f.exists()))
+cas = bytearray(164)
+cas[0], cas[2], cas[4], cas[0x81], cas[0x82] = 0x11, 1, 36, 1, 20
+cas[0x90:0xA4] = bytes(range(0x40, 0x54))
+prog = usb / "TESZT" / "PROG.CAS"
+check(".CAS a saját fejlécével, byte-ra pontosan", prog.exists() and prog.read_bytes() == bytes(cas)
+      and r[0x14:0x17] == bytes(3), r[0x14:0x17].hex(" "))
+check(".CAS olvasás fejléc nélkül", r[0x17] == 0 and r[0x18:0x1A] == bytes([36, 0]) and r[0x1A] == 1, r[0x17:0x1B].hex(" "))
+names = sorted(mem[0x400 + 17 * i:0x400 + 17 * i + 12].decode("latin-1").strip() for i in range(r[0x1B]))
+check("lista", names == ["ADAT.BIN", "PROG.CAS", "TORLES.BIN"], str(names))
+check("Delete, MkDir/RmDir, nem üres RmDir hiba, ChDir ..", r[0x1C:0x20] == bytes([0, 0, 0, 0x87]) and r[0x20] == 0,
+      r[0x1C:0x21].hex(" "))
+check("a kártya flash-e (3 bejegyzés)", r[0x21] == 3, str(r[0x21]))
+check("NanoSD a névtáblából (10h)", r[0x22] == 0 and r[0x23] == 0x10, r[0x22:0x24].hex(" "))
+check("hiányzó fájl", r[0x24] == 0x84, f"{r[0x24]:02X}")
 sys.exit(1 if bad else 0)
 EOF
 

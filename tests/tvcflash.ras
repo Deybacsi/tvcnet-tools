@@ -1,0 +1,139 @@
+program TVCflashTest;
+/*
+  Teszt: a TVCflash unit (a TVCnet saját fájltárolója) a freeTVC-ben. A
+  freeTVC a FREETVC_TVCNET_FLASH környezeti változóban megadott mappát adja a
+  TVCnet flash-éül; a tesztfuttató a végén ezt a mappát is megnézi. A
+  tárolóban előre: README.TXT ("hello\n").
+
+  Eredmények a 7000h-tól:
+
+    7000  Detect, 7001 FileCount
+    7002  Create ADAT.BIN, 7003-7004 a két Write (238 + 62 byte), 7005 CloseWrite
+    7006  OpenRead ADAT.BIN, 7007-700A FileSize, 700B-700C a beolvasott byte-ok
+          száma, 700D 1, ha egyezik a kiírttal
+    700E  a lista bejegyzéseinek száma, a bejegyzések a 7400h-tól
+    700F  Delete TORLES.BIN (előtte létrehozva, 10 byte), 7010 Delete NINCS.BIN
+    7011  OpenRead NINCS.BIN (hiba), 7012 Create "ROSSZ NEV" (hiba)
+    7013  Pwd, 7014 ChDir "/", 7015 ChDir "GAMES" (hiba)
+    7016  20 fájl létrehozása (L00.BIN ... L19.BIN, 1 byte): a hibák száma
+    7017  a lista bejegyzéseinek száma utána (lapozva, 14-esével)
+*/
+@use "../unit/tvcnet"
+@use "../unit/tvcflash"
+
+var
+	r : array[64] of byte at $7000;
+	readBuf : array[512] of byte at $7100;
+	entries : array[512] of byte at $7400;
+	pwdBuf : array[8] of byte;
+	data : array[300] of byte;
+	nAdat : string = "adat.bin";
+	nTorles : string = "/TORLES.BIN";
+	nNincs : string = "NINCS.BIN";
+	nRossz : string = "ROSSZ NEV";
+	nRoot : string = "/";
+	nGames : string = "GAMES";
+	lName : array[8] of byte;
+	i, n, k, same, cnt, errs : byte;
+	count : integer;
+	p : pointer;
+
+begin
+	asm(" ei");
+	TVCnet::Speed := TVCnet::SPEED_FAST;
+	for count := 0 to 300 do
+		data[count] := lo(count) * 7 + 3;
+
+	r[0] := TVCflash::Detect();
+	r[1] := TVCflash::FileCount;
+
+	// --- 300 byte két darabban ---------------------------------------------
+	r[2] := TVCflash::Create(#nAdat, 0);
+	r[3] := TVCflash::Write(#data, 238);
+	p := #data;
+	p := p + 238;
+	r[4] := TVCflash::Write(p, 62);
+	r[5] := TVCflash::CloseWrite();
+
+	// --- Visszaolvasás -----------------------------------------------------
+	r[6] := TVCflash::OpenRead(#nAdat);
+	for k := 0 to 4 do
+		r[7 + k] := TVCflash::FileSize[k];
+	count := 0;
+	p := #readBuf;
+	n := TVCflash::ReadChunk(p);
+	while (n <> 0) do
+	begin
+		count := count + n;
+		p := p + n;
+		n := TVCflash::ReadChunk(p);
+	end;
+	TVCflash::CloseRead();
+	r[$0B] := lo(count);
+	r[$0C] := hi(count);
+	same := 1;
+	for count := 0 to 300 do
+		if (readBuf[count] <> data[count]) then
+			same := 0;
+	r[$0D] := same;
+
+	// --- Törlés ------------------------------------------------------------
+	TVCflash::Create(#nTorles, 0);
+	TVCflash::Write(#data, 10);
+	TVCflash::CloseWrite();
+
+	// --- Lista ---------------------------------------------------------------
+	cnt := 0;
+	p := #entries;
+	n := TVCflash::ListFirst();
+	while (n = TVCflash::OK) do
+	begin
+		for k := 0 to 17 do
+			p[k] := TVCflash::Entry[k];
+		p := p + 17;
+		inc(cnt);
+		n := TVCflash::ListNext();
+	end;
+	r[$0E] := cnt;
+
+	r[$0F] := TVCflash::Delete(#nTorles);
+	r[$10] := TVCflash::Delete(#nNincs);
+	r[$11] := TVCflash::OpenRead(#nNincs);
+	r[$12] := TVCflash::Create(#nRossz, 0);
+	r[$13] := TVCflash::Pwd(#pwdBuf);
+	r[$14] := TVCflash::ChDir(#nRoot);
+	r[$15] := TVCflash::ChDir(#nGames);
+
+	// --- 20 kis fájl, aztán a lapozott lista ---------------------------------
+	errs := 0;
+	lName[0] := $4C;    // "L"
+	lName[3] := $2E;    // "."
+	lName[4] := $42;    // "B"
+	lName[5] := $49;    // "I"
+	lName[6] := $4E;    // "N"
+	lName[7] := 0;
+	for i := 0 to 20 do
+	begin
+		k := i / 10;
+		lName[1] := $30 + k;
+		lName[2] := $30 + i - k * 10;
+		if (TVCflash::Create(#lName, 0) <> TVCflash::OK) then
+			inc(errs);
+		if (TVCflash::Write(#data, 1) <> TVCflash::OK) then
+			inc(errs);
+	end;
+	r[$16] := errs;
+	cnt := 0;
+	n := TVCflash::ListFirst();
+	while (n = TVCflash::OK) do
+	begin
+		inc(cnt);
+		n := TVCflash::ListNext();
+	end;
+	r[$17] := cnt;
+
+	asm("
+test_done:
+	jr test_done
+	");
+end.

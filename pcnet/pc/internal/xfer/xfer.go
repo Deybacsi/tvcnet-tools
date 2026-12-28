@@ -54,7 +54,7 @@ var (
 
 // Session egy kapcsolat és a hozzá tartozó beállítások, visszahívások.
 type Session struct {
-	C *proto.Conn
+	C proto.Remote
 
 	// Overwrite = true: minden létező célt kérdés nélkül felülír (-f).
 	Overwrite bool
@@ -74,16 +74,35 @@ type Session struct {
 	Skipped int    // a kihagyott célok száma
 }
 
-// New egy munkamenet a kapcsolathoz; megjegyzi a TVC aktuális könyvtárát.
-func New(c *proto.Conn) (*Session, error) {
+// New egy munkamenet a tárolóhoz; megjegyzi a TVC aktuális könyvtárát.
+func New(c proto.Remote) (*Session, error) {
 	s := &Session{C: c, allAns: Yes}
 	p, err := c.Pwd()
+	// Kártya nélkül (NO_SD) a kapcsolat megmarad, a gyökérből indulunk; a
+	// fájlműveletek majd ugyanezt a hibát kapják.
+	if proto.IsStatus(err, proto.NoSD) {
+		p, err = "/", nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	s.cwd = Clean(p)
 	s.home = s.cwd
 	return s, nil
+}
+
+// Resync újra lekérdezi a TVC aktuális könyvtárát (meghajtóváltás után).
+func (s *Session) Resync() error {
+	p, err := s.C.Pwd()
+	if proto.IsStatus(err, proto.NoSD) {
+		p, err = "/", nil
+	}
+	if err != nil {
+		return err
+	}
+	s.cwd = Clean(p)
+	s.home = s.cwd
+	return nil
 }
 
 // ResetAnswers a "mindet" válaszokat felejti el (a TUI minden művelet előtt).
@@ -354,7 +373,7 @@ func (s *Session) readAll(src, op string) ([]byte, error) {
 	if crc != proto.CRC16(data) {
 		return nil, fmt.Errorf("%s: %w (TVC: %04Xh, PC: %04Xh)", src, ErrCRC, crc, proto.CRC16(data))
 	}
-	if proto.IsCas(src) {
+	if proto.IsCas(src) && s.C.StripsCas() {
 		data = proto.WithCasHeader(data)
 	}
 	return data, nil
@@ -417,8 +436,10 @@ func (s *Session) CopyFile(src, dst string) error {
 		force = true
 		err = s.C.Copy(srcRel, name, true)
 	}
-	if proto.IsStatus(err, proto.TooBig) {
-		s.notice("%s: nem fér a TVC memóriájába, a PC másolja", src)
+	if proto.IsStatus(err, proto.TooBig) || proto.IsStatus(err, proto.NotSupported) {
+		if proto.IsStatus(err, proto.TooBig) {
+			s.notice("%s: nem fér a TVC memóriájába, a PC másolja", src)
+		}
 		data, err := s.readAll(src, "Másolás (le)")
 		if err != nil {
 			return err

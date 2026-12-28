@@ -4,8 +4,11 @@ TRSE unit és példaprogramok a [TVCnet](https://github.com/Deybacsi/TVCnet) WiF
 
 - `unit/tvcnet.tru`: a TVCnet minden funkciója TRSE programokból, mindhárom sebességmódban: PING, ECHO, STATUS, WIFI, GET, TCP kapcsolat, TCP szerver (LISTEN), Hayes modem (TERM).
 - `unit/nanosd.tru`: a NanoSD IO kártya közvetlen kezelése (könyvtárak, fájlok olvasása és byte-ra pontos írása), az operációs rendszer magnó hívásai nélkül.
+- `unit/tvcflash.tru`: a TVCnet saját fájltárolója (a modul flash-e, kb. 100 KB) a TVC-ről: lista, olvasás, írás, törlés. A függvényei ugyanolyan nevűek, mint a NanoSD unité (lásd [Tárolók](#tárolók)). A TVCnet 4-es protokoll verziójától.
 - `examples/`: példaprogramok, CAS fájlként is lefordíthatók.
-- `pcnet/`: PCnet, fájlkezelő a PC és a TVC NanoSD kártyája között, a TVCnet-en keresztül (lásd [PCnet](#pcnet)): a TVC oldali program (`pcnet/tvc/`) és a PC kliens (`pcnet/pc/`, Go).
+- `unit/card256.tru`: a TVC256k++ kártya tárolói (USB pendrive, PSRAM, a kártya flash-e) a kártya saját fájlparancsaival.
+- `unit/drives.tru`: megkeresi a gépben lévő tárolókat (NanoSD, TVC256k++), és egységes hívásokkal, közös eredménykódokkal kezeli őket.
+- `pcnet/`: PCnet, fájlkezelő a PC és a TVC tárolói (NanoSD, TVC256k++), illetve a TVCnet flash-e között, a TVCnet-en keresztül (lásd [PCnet](#pcnet)): a TVC oldali program (`pcnet/tvc/`) és a PC kliens (`pcnet/pc/`, Go).
 - `menu/`: a TVCnet menüje, ami a TVCnet firmware-be kerül, és a TVC-n a `LOAD` indítja (lásd [Menü](#menü)).
 
 ## Állapot
@@ -14,6 +17,8 @@ TRSE unit és példaprogramok a [TVCnet](https://github.com/Deybacsi/TVCnet) WiF
 - A PCnet TVC a freeTVC-ben TVCnet- és NanoSD-emulációval működik, egy Python tesztklienssel és a PC klienssel kipróbálva.
 - A PC kliens Linuxon kipróbálva; Windowsra és macOS-re lefordul, de ott még nem futott. A TVCnet automatikus keresése (mDNS, a helyi hálózat végigkérdezése) valódi TVCnet-tel még nincs kipróbálva.
 - Valódi TVC-n, valódi TVCnet-tel és NanoSD kártyával még nincsenek kipróbálva.
+- A TVCnet flash (a `tvcflash` unit, a PCnet flash meghajtója) a freeTVC-ben, illetve a weboldal API-ját utánzó helyi szerverrel kipróbálva; valódi TVCnet-en még nem.
+- A TVC256k++ (`card256`, `drives` unit, a PCnet meghajtói) csak a freeTVC emulációjával kipróbálva; valódi kártyán még nem.
 - A unit vonal rutinjai byte-ra azonosak a TVCnet repó `tvc/tvcnet.inc` rutinjaival (lásd [Tesztek](#tesztek)).
 
 ## Mi kell hozzá
@@ -76,6 +81,7 @@ Minden kérés állapotot ad vissza: `OK`, `NONE`, `BUSY`, `DATA`, `LAST` (a pro
 | `Wifi(név, jelszó)` | WiFi hálózat beállítása (a névben nem lehet vessző) |
 | `Get(url)` | letöltés indítása (`http://`, `https://` vagy könyvjelző név) |
 | `Next(max)` | a futó feladat következő darabja (`BUSY`, `DATA`, `LAST`, hiba); `ERR_HTTP` után a `HttpStatus` a státuszkód |
+| `Info()` | az utolsó `Get` után a HTTP státuszkód (`HttpStatus`), a tartalom típusa (`TypeText`, `TypeLen`) és az átirányítások utáni végső cím (`FinalUrl`). Az 5-ös protokoll verziótól. |
 | `Close()` | a letöltés vagy a TCP kapcsolat lezárása |
 | `Open(gép:port)` | TCP kapcsolat indítása |
 | `Send(adat, hossz)` | küldés a TCP kapcsolaton (`BUSY`: tele a sor, később újra) |
@@ -110,15 +116,45 @@ A részletes leírás minden függvény előtt ott van a `unit/tvcnet.tru`-ban. 
 - A képernyő- és billentyűzetkezelés a `examples/console.tru`-ban van: a TVC operációs rendszerének szerkesztőjét és billentyűzet meghajtóját hívja.
 - Kilépés után a BASIC kiír egy számot: a TRSE TVC programjai egy `PRINT USR(6659)` BASIC sorral indulnak, és ez a gépi kód visszatérési értéke.
 
+## Tárolók
+
+A tároló unitok (`nanosd`, `card256`, `tvcflash`) ugyanolyan nevű függvényeket adnak, így egy program kis változtatással bármelyiket kezelheti. A `drives` unit ugyanezeket a hívásokat a kiválasztott meghajtóra (NanoSD, TVC256k++ USB, PSRAM, flash) továbbítja, közös eredménykódokkal (`OK`, `END_OF_LIST`, `NOT_FOUND`, `EXISTS`, `NO_MEDIA`, `BAD_NAME`, `READ_ONLY`, `FAILED`; az eredeti a `Drives::Raw`-ban); a `Drives::Detect()` után a `Drives::Kinds` sorolja fel, mi van a gépben, a `Drives::Select()` választ.
+
+| Függvény | Mit csinál |
+|---|---|
+| `Detect()` | megkeresi a tárolót: `OK` vagy `NO_CARD` |
+| `Pwd(Buf)`, `ChDir(Path)` | az aktuális könyvtár, könyvtárváltás |
+| `ListFirst()`, `ListNext()`, `ListStop()` | a könyvtár bejegyzései egyenként az `Entry`-be (17 byte: 8.3 név 12 byte-on, típus: 0 könyvtár, 1 fájl, méret 4 byte) |
+| `OpenRead(Path)`, `ReadChunk(Buf)`, `CloseRead()` | olvasás darabonként; a méret a `FileSize`-ban |
+| `Create(Path, Type)`, `Write(Buf, Len)`, `CloseWrite()` | írás darabonként |
+| `Delete(Path)` | fájl törlése |
+| `MkDir(Path)`, `RmDir(Path)` | csak a NanoSD-nél |
+
+Eltérések:
+
+- darabméret: NanoSD 64 byte, Card256 240, TVCflash 240 (olvasás) és 238 (írás);
+- `.CAS` olvasás: a NanoSD és a TVC256k++ levágja a 128 byte-os fejlécet, a TVCflash nem; íráskor mindhárom a kapott byte-okat írja (a Card256 a kártya saját fejlécét a `Create()`-ben felülíratja);
+- egy létező fájlba írás: a NanoSD a végéhez fűz (előbb `Delete()` kell), a Card256 és a TVCflash felülír;
+- a TVCflash egy mappa, könyvtárak nélkül, és a `tvcnet` unitot is használni kell hozzá (előtte: `@use "unit/tvcnet"`); a `drives` unithoz a `nanosd` és a `card256` kell előtte;
+- a Card256 meghajtója a `Card256::Drive` (`DRIVE_USB`, `DRIVE_PSRAM`, `DRIVE_FLASH`); a kártya firmware-je (v0.24) a PSRAM-ot és a flash-t csak olvasásra nyitja; a `MkDir()` a szülőt nem hozza létre;
+- a NanoSD és a Card256 a kártyát a kártyahelyek névtáblájában keresi (0040h + 30h * slot), így bármelyik slotban megtalálja, akkor is, ha a másik vette el a `LOAD`-ot;
+- az eredménykódok unitonként mások (a `drives` unit fordítja őket közösre).
+
 ## Menü
 
-A TVCnet firmware-be épített programok indítója (`menu/menu.ras`). A TVC-n a `LOAD` hozza le: a TVCnet magnóként egy kis betöltőt ad, az a gyors vonalon a menüt. A menü:
+A TVCnet fájltárolójában lévő programok indítója (`menu/menu.ras`). A TVC-n a `LOAD` hozza le: a TVCnet magnóként egy kis betöltőt ad, az a gyors vonalon a menüt. A menü:
 
-- kék alapon fehér betűkkel kiírja a firmware verzióját, a WiFi nevét és az IP címet (WiFi nélkül azt, hogy telefonról hogyan lehet beállítani);
 - a programok listáját egy GET-tel kéri le (`http://127.0.0.1/programs`, a firmware helyben szolgálja ki, WiFi nélkül is);
-- fel/le nyíllal vagy a számmal választható, az ENTER letölti (`http://127.0.0.1/cas/NÉV.CAS`) és elindítja a programot, ahogy a ROM `LOAD`-ja tenné; a ROM rutinjainak címét a ROM-ban keresi meg, így az 1.2, 2.1 és 2.2 ROM-mal is megy; az ESC visszalép a BASIC-be.
+- fel/le nyíllal választható, 13 program látszik egyszerre, a többihez a lista görget; az ENTER letölti (`http://127.0.0.1/cas/NÉV.CAS`) és elindítja a programot, ahogy a ROM `LOAD`-ja tenné; a ROM rutinjainak címét a ROM-ban keresi meg, így az 1.2, 2.1 és 2.2 ROM-mal is megy; az ESC visszalép a BASIC-be, az R újra lekéri a listát;
+- alul az állapotsorban a WiFi neve, a jelerősség, az IP cím és az óra látszik (WiFi nélkül az, hogy telefonról hol lehet beállítani); az órát a menü a TVC megszakításaiból lépteti, az időt induláskor, éjfélkor és az R-re kéri a TVCnet-től;
+- az I billentyűre a firmware és a protokoll verzióját, a hálózat adatait és a weboldal címét mutatja;
+- üres tárolónál kiírja, hogy a weboldalon lehet programot feltölteni.
 
-Fordítás: `menu/build.sh`, a kimenet `menu/menu.cas`; ez a TVCnet firmware-ben az `esp32s3/programs/MENU.CAS`. A `menu/build.sh test` a freeTVC-s teszthez fordít: a lista és a programok egy helyi HTTP szerverről jönnek (`http://127.0.0.1:8085/`).
+Legfeljebb 48 `.CAS` program jelenik meg, névsorban. A 16 KB-nál nagyobb programot a ROM `LOAD`-ja tölti be, mert az nem fér el a menü mellett a memóriában: a TVCnet magnóként játssza le, ez kb. négyszer lassabb a gyors vonalnál (40 KB kb. 110 másodperc).
+
+Az elrendezés ötletei (állapotsor, kijelölősáv, adatlap) a ZX Spectrumos [zx-modem](https://github.com/rnold182/zx-modem) menüjéből jönnek; kód nincs átvéve belőle.
+
+Fordítás: `menu/build.sh`, a kimenet `menu/menu.cas`; ez a TVCnet firmware-ben az `esp32s3/programs/MENU.CAS`. A `menu/build.sh test` a freeTVC-s teszthez fordít: a lista és a programok egy helyi HTTP szerverről jönnek (`http://127.0.0.1:8085/`); utána a `tests/menu_test.py` próbálja végig.
 
 ## PCnet
 
@@ -129,12 +165,13 @@ Fájlkezelő a PC és a TVC NanoSD IO kártyája között: a PC-s program a TVCn
 
 A protokoll: [docs/PCNET_PROTOKOLL.md](docs/PCNET_PROTOKOLL.md).
 
-Kell hozzá: TVCnet a 3-as protokoll verziójú firmware-rel (`LISTEN`), és a NanoSD IO kártya.
+Kell hozzá: TVCnet a 3-as protokoll verziójú firmware-rel (`LISTEN`; a flash-hez a 4-es), és a TVC-n egy tároló: NanoSD IO kártya vagy TVC256k++ (USB pendrive, PSRAM, a kártya flash-e). Tároló nélkül a PCnet TVC is elindul, és a PC így is a TVCnet flash-ét kezelheti.
 
 ### PCnet TVC
 
 - Fordítás: `pcnet/tvc/build.sh`, ebből `pcnet/tvc/pcnet.cas` lesz, ami TVC-n `LOAD`-dal betölthető és `RUN`-nal indítható.
 - A szkript a TRSE utólagos optimalizálója (a beállításokban "post_optimize") nélkül fordít: a TRSE Z80 optimalizálója egy ekkora programnál összeomolhat. A TRSE beállításaiból egy ideiglenes másolatot használ (`TRSE_SETTINGS`, alapból `~/.local/share/TRSE/trse.ini`), az eredetit nem változtatja meg.
+- NanoSD nélkül is elindul: a képernyőn „Nincs NanoSD kartya” áll, a PC kapcsolódhat, de a fájlműveletek `NO_SD` hibát kapnak. A NanoSD-t a magnó átirányításból (0B05h) és a kártyahelyek névtáblájából is megkeresi, így akkor is megtalálja, ha egy másik kártya (pl. TVC256k++) vette át a `LOAD`-ot.
 - Indulás után a képernyőn a TVCnet címe és portja áll, és hogy vár-e a PC-re vagy a PC csatlakozva van. Átvitel közben a fájl neve, mérete, egy folyamatjelző és a figyelmeztetés látszik, hogy a gépet ne kapcsold ki.
 - ESC: átvitel közben megszakítja az átvitelt, egyébként kilép a programból.
 
@@ -150,7 +187,7 @@ A `pcnet/pc/build.sh` Linuxra (amd64, arm64), Windowsra (amd64) és macOS-re (In
 
 **A TVCnet megkeresése.** A PCnet TVC indulása után a `pcnet` magától megkeresi a TVCnet-et: előbb mDNS-sel (`_tvcnet._tcp`, `tvcnet.local`), aztán a `tvcnet` néven (a router névfeloldása), végül a helyi /24-es hálózat minden címén. Minden jelöltet a TVCnet `/api/id` végpontja ellenőriz. Ha több TVCnet van, a felület listát mutat. A cím kézzel is megadható: `--host 192.168.0.10` (a port alapból 6464), vagy a `PCNET_HOST` környezeti változóban. A `pcnet find` minden módszert végigpróbál, és kiírja a talált TVCnet-eket.
 
-**Terminálos felület:** `pcnet` alparancs nélkül. Bal oldalon a PC egy mappája, jobb oldalon a kártya.
+**Terminálos felület:** `pcnet` alparancs nélkül. Bal oldalon a PC egy mappája, jobb oldalon a TVC egy meghajtója (a panel felirata a neve, pl. `NanoSD: /GAMES`). A színek a Midnight Commanderéi: kék panelek, cián kijelölő sáv (csak az aktív panelen), sárga megjelölt fájlok, szürke párbeszédablakok. **Meghajtóváltás: F9 vagy `d`**: a TVC tárolói (NanoSD, USB, PSRAM, 256k flash; mellettük, hogy üres-e és csak olvasható-e), és a TVCnet flash-e. Tároló vagy adathordozó nélkül a jobb panel üres, az állapotsor kiírja az okát.
 
 | Billentyű | Mit csinál |
 |---|---|
@@ -182,7 +219,8 @@ pcnet mv [-r] FORRÁS CÉL
 pcnet find
 ```
 
-- A kapcsolók (`--host`, `-f`: felülírás kérdés nélkül, `-r`: könyvtár a tartalmával) az argumentumok elé kerülnek.
+- A kapcsolók (`--host`, `--drive`, `-f`: felülírás kérdés nélkül, `-r`: könyvtár a tartalmával) az argumentumok elé kerülnek.
+- `--drive`: a TVC melyik tárolója (`nanosd`, `usb`, `psram`, `"256k flash"`; alapból az első, amit a TVC talált), vagy `flash`: a TVCnet saját flash-e.
 - Két vagy több argumentumnál az utolsó a cél. A cél könyvtár, ha `/`-re végződik, vagy ha már létező könyvtár.
 - A kártyán a relatív útvonal a TVC aktuális könyvtárához képest értendő; a `pcnet` egy alparancs végén visszaállítja azt. Szkriptben az abszolút útvonal (`/GAMES/PROG.CAS`) biztosabb.
 - A `cp` és az `mv` a kártyán belül másol. A TVC a memóriájában másol; ha a fájl nem fér el, a PC tölti le és vissza.
@@ -192,6 +230,8 @@ pcnet find
 **Nevek.** A NanoSD csak 8.3-as neveket ismer (legfeljebb 8 karakteres név, 3 karakteres kiterjesztés, nagybetű, legfeljebb 8 könyvtárszint, az útvonal legfeljebb 63 karakter). Feltöltéskor a `pcnet` a hosszabb nevekhez rövid nevet javasol: ékezet nélkül, nagybetűvel, a szóközök nélkül (`Árvíztűrő tükörfúrógép.txt` -> `ARVIZTUR.TXT`). Ha a rövid név foglalt, `~1`, `~2` kerül a végére (`HOSSZU~1.TXT`). A kiterjesztés nélküli fájl `.BIN`-t kap, mert a NanoSD a pont nélküli névhez `.CAS`-t tenne. A parancssor kiírja az új neveket, a felület feltöltés előtt megmutatja őket, és átírhatók.
 
 **`.CAS` fájlok.** Feltöltéskor a fájl byte-ra pontosan, a fejlécével együtt kerül a kártyára. Letöltéskor és másoláskor a NanoSD levágja a 128 byte-os fejlécet; a `pcnet` (és másolásnál a TVC) újraépíti, hogy a fájl TVC-n `LOAD`-dal és emulátorban is betölthető legyen. Az eredeti fejléc esetleges egyéb byte-jai elvesznek.
+
+**A TVCnet flash-e.** A jobb panel a TVC kártyája helyett a TVCnet saját fájltárolóját is mutathatja: F9 vagy `d`, „TVCnet flash”. Ez a TVCnet weboldalán át megy (HTTP, a 80-as port), a TVC-n nem kell hozzá futnia semminek; ha a PCnet TVC nem válaszol, a hibaablakban is van „TVCnet flash” gomb. A tároló egy mappa 8.3-as nevekkel, könyvtár nélkül; a fejlécben a szabad hely látszik. A `.CAS` programokat a TVCnet menüje felsorolja és elindítja. A parancssorban: `pcnet --drive flash ls`, `put`, `get`, `rm`, `cp`, `mv` (a `--http CÍM[:PORT]` a weboldal címe, alapból a `--host` gépe). A `.CAS` fájlok itt a fejlécükkel együtt jönnek és mennek. Ha a TVC éppen a TVCnet-tel beszél, a TVCnet nem ír a flash-re (a `pcnet` ezt hibaként írja ki, kicsit később újra kell próbálni).
 
 **Épség.** Minden fájl CRC-16 ellenőrzéssel megy. Hibás feltöltés vagy megszakítás után a `pcnet` törli a félkész fájlt a kártyáról. Letöltéskor egy ideiglenes fájlba ír, és csak egyező CRC után nevezi át, így egy félbeszakadt letöltés nem rontja el a meglévő fájlt.
 
@@ -205,9 +245,11 @@ pcnet find
 - `listen.ras`: LISTEN, egy Python kliens (`listen_client.py`) kapcsolódik a TVC-hez, adatot cserél vele, és egy második kliens nem jut be.
 
 - `nanosd.ras`: a NanoSD unit a freeTVC NanoSD emulációjával (az SD kártya egy mappa a PC-n): könyvtárak, írás, visszaolvasás, lista, törlés; a futtató a mappa tartalmát is ellenőrzi.
+- `card256.ras`: a Card256 unit a freeTVC TVC256k++ emulációjával (a pendrive és a kártya flash-e egy-egy mappa): könyvtárak, írás, visszaolvasás, `.CAS` byte-ra pontosan, lista, törlés, a flash listája; a NanoSD a 0. slotban, a TVC256k++ a 3.-ban, így a NanoSD felismerése a névtáblából is ki van próbálva.
+- `tvcflash.ras`: a TVCflash unit: írás két darabban, visszaolvasás, lista lapozva (22 fájl), törlés, hibás nevek. A freeTVC a `FREETVC_TVCNET_FLASH` környezeti változóban megadott mappát adja a TVCnet flash-éül (ehhez egy helyi freeTVC kiegészítés kell, a freeTVC kiadásában nincs benne).
 - PCnet: a PCnet TVC a freeTVC-ben TVCnet-tel és NanoSD-vel fut, a `pcnet_client.py` Python kliens kapcsolódik hozzá, és a protokoll minden műveletét kipróbálja (feltöltés, letöltés, CRC, felülírás, másolás, lapozott lista, törlés, hibás kérések, bontás és újrakapcsolódás, ESC). A kártya mappáját is ellenőrzi. A freeTVC szöveges monitorán (6591-es port) képernyőképeket készít a `tests/out/` mappába.
 - PCnet PC: a Go kliens fordítása, `go vet` és unit tesztjei (CRC, `.CAS` fejléc, 8.3 nevek és névjavaslat, `/api/id`, mDNS csomagok), aztán egy második freeTVC a PCnet TVC-vel. A `pcnet_go_test.py` a parancssori alparancsokat futtatja (feltöltés, letöltés, felülírás, másolás a TVC-n és a PC-n, áthelyezés, könyvtárak, törlés, hibák), és a kártya mappáját ellenőrzi. Utána a terminálos felület tesztje fut a tcell szimulált képernyőjén: billentyűket küld, a kártyát ellenőrzi, a képernyők szövegét a `tests/out/pcnet_tui_*.txt` fájlokba menti.
 
-A LISTEN és a PCnet tesztjéhez a firmware 3-as protokoll verziója kell a freeTVC-ben, és a freeTVC TVCnet emulációjának a `LISTEN`-t (helyi TCP szerver a 127.0.0.1-en) is ismernie kell. A tesztek a 6464, 6465, 6591, 8765 és 8766 portot használják.
+A tesztekhez a firmware 4-es protokoll verziója kell a freeTVC-ben (a 3-assal a TVCflash teszt nem megy), és a freeTVC TVCnet emulációjának a `LISTEN`-t (helyi TCP szerver a 127.0.0.1-en) is ismernie kell. A tesztek a 6464, 6465, 6591, 8765 és 8766 portot használják.
 
 Kell hozzá: a TRSE, a freeTVC `freetvc-headless` programja TVCnet támogatással, sjasmplus, Python 3 és Go 1.22 vagy újabb (`TRSE`, `FREETVC`, `SJASMPLUS`, `GO` környezeti változók).

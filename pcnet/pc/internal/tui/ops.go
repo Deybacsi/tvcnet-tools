@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 
 	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/names"
@@ -149,7 +150,11 @@ func (a *app) upload(items []item, move bool) {
 		})
 	}
 
-	title := fmt.Sprintf("%s a TVC-re (%s)", verb(move), dstDir)
+	target := "a TVC-re"
+	if a.drive == driveFlash {
+		target = "a TVCnet flash-re"
+	}
+	title := fmt.Sprintf("%s %s (%s)", verb(move), target, dstDir)
 	switch {
 	case len(changed) == 0:
 		a.choose(title+":"+listNames(items, 8), []string{verb(move), "Mégse"}, func(i int) {
@@ -198,6 +203,15 @@ func (a *app) upload(items []item, move bool) {
 		form.AddButton("Mégse", a.closeDialog)
 		form.SetCancelFunc(a.closeDialog)
 		form.SetBorder(true).SetTitle(" " + title + ": a kártya 8.3-as neveket ismer ")
+		dialogBox(form.Box)
+		for k := 0; k < form.GetFormItemCount(); k++ {
+			if f, ok := form.GetFormItem(k).(*tview.InputField); ok {
+				f.SetBackgroundColor(colDialog) // a mező utáni rész is szürke legyen
+			}
+		}
+		form.SetLabelColor(colDialogFg).SetFieldBackgroundColor(colBar).SetFieldTextColor(colDialogFg).
+			SetButtonStyle(tcell.StyleDefault.Background(colDialogFg).Foreground(colDialog)).
+			SetButtonActivatedStyle(tcell.StyleDefault.Background(colBar).Foreground(colDialogFg))
 		a.dialog(form, 72, 2*len(changed)+5)
 	}
 }
@@ -266,6 +280,9 @@ func (a *app) remove(p *panel) {
 	where := "a PC-ről"
 	if p.remote {
 		where = "a TVC kártyájáról"
+		if a.drive == driveFlash {
+			where = "a TVCnet flash-ről"
+		}
 	}
 	text := fmt.Sprintf("Törlöm %s (a könyvtárat a tartalmával)?%s", where, listNames(items, 8))
 	a.choose(text, []string{"Törlés", "Mégse"}, func(i int) {

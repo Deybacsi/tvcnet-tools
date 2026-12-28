@@ -76,14 +76,16 @@ Válasz (TVC -> PC):
 | 00h | `OK` | rendben |
 | 01h | `NOT_FOUND` | nincs ilyen fájl vagy könyvtár |
 | 02h | `EXISTS` | már van ilyen nevű fájl (felülírás nélkül) |
-| 03h | `NO_SD` | nincs SD kártya a NanoSD-ben |
+| 03h | `NO_SD` | nincs tároló a gépben, vagy nincs benne adathordozó (SD kártya, pendrive); a `HELLO` ilyenkor is OK |
 | 04h | `TOO_BIG` | a fájl nem fér a TVC memóriájába (helyi másolásnál) |
-| 05h | `IO_ERROR` | a NanoSD hibát jelzett; a válasz adata a NanoSD állapotkódja (1 byte) |
+| 05h | `IO_ERROR` | a tároló hibát jelzett; a válasz adata a tároló saját kódja (1 byte) |
 | 06h | `BAD_REQUEST` | ismeretlen művelet, hibás hossz vagy paraméter |
 | 07h | `NOT_OPEN` | nincs nyitott fájl ehhez a művelethez |
 | 08h | `BAD_NAME` | a név nem 8.3-as, vagy túl mély az útvonal |
 | 09h | `ABORTED` | a TVC-n a felhasználó megszakította |
+| 0Ah | `READ_ONLY` | a meghajtó csak olvasható (a 2-es verziótól) |
 
+- A TVC256k++ hibái (80h + a FatFs vagy littlefs kódja): 84h, 85h, FEh `NOT_FOUND`; 88h, EFh `EXISTS`; 8Ch (nincs pendrive) `NO_SD`; 86h `BAD_NAME`; 8Ah, A8h `READ_ONLY`; minden más `IO_ERROR` a kódjával (pl. 87h: a könyvtár nem üres).
 - A NanoSD hibái: 82h (nincs ilyen fájl), 8Dh (nincs ilyen könyvtár) és 98h (a törlés nem sikerült: nincs ilyen fájl, vagy könyvtár) `NOT_FOUND`; 94h (a könyvtár létrehozása nem sikerült, általában mert már van) `EXISTS`; FFh `NO_SD`; minden más `IO_ERROR` a NanoSD kódjával (pl. 96h: az `RMDIR` könyvtára nem üres vagy nincs meg).
 - `ABORTED`: ha a TVC-n átvitel közben (nyitott fájlnál) megnyomják az ESC-et, a TVC lezárja a fájlt, és a PC következő fájlművelete (`READ`, `READ_CLOSE`, `WRITE`, `WRITE_CLOSE`) egyszer `ABORTED`-et kap, utána `NOT_OPEN`-t. Egy félbeszakított feltöltés részlete a kártyán marad.
 
@@ -91,8 +93,9 @@ Válasz (TVC -> PC):
 
 | Kód | Művelet | Kérés adata | Válasz adata |
 |---|---|---|---|
-| 01h | `HELLO` | protokoll verzió (1) | protokoll verzió (1), `MAXMSG` (2), a program verziója (szöveg), SD van-e (1), a NanoSD firmware verziója (szöveg), a helyi másolás legnagyobb mérete (2) |
+| 01h | `HELLO` | protokoll verzió (1) | protokoll verzió (1), `MAXMSG` (2), a program verziója (szöveg), a helyi másolás legnagyobb mérete (2), a meghajtók száma (1), meghajtónként: azonosító (1), tulajdonságok (1), név (szöveg), leírás (szöveg) |
 | 02h | `BYE` | - | - |
+| 03h | `DRIVE` | a meghajtó azonosítója (1) | - |
 | 10h | `PWD` | - | az aktuális könyvtár (szöveg) |
 | 11h | `CD` | útvonal | - |
 | 12h | `LIST` | 0: az első bejegyzésektől, 1: folytatás | darabszám (1), bejegyzések, van-e még (1) |
@@ -107,13 +110,15 @@ Válasz (TVC -> PC):
 | 32h | `WRITE_CLOSE` | - | CRC-16 a beírt byte-okra (2) |
 | 40h | `COPY` | forrás útvonal, cél útvonal, felülírás (1) | - |
 
-- A PCnet protokoll verziója (a `HELLO`-ban) jelenleg 1. A TVC a PC verziójától függetlenül válaszol, az eltérést a PC kezeli.
-- `LIST` bejegyzése 17 byte, ahogy a NanoSD adja: név (12 byte, 8.3 alakban, szóközzel kiegészítve), típus (1: 00h könyvtár, 01h fájl), méret (4). A `.CAS` nevű fájlok méretéből a NanoSD levonja a 128 byte-os fejlécet.
+- A PCnet protokoll verziója (a `HELLO`-ban) jelenleg 2. A TVC a PC verziójától függetlenül válaszol, az eltérést a PC kezeli. Az 1-es verzió `HELLO` válasza: verzió, `MAXMSG`, a program verziója, SD van-e (1), a NanoSD firmware verziója (szöveg), a helyi másolás legnagyobb mérete (2); ott egy meghajtó van, a NanoSD, és nincs `DRIVE`. A PC kliens mindkettőt kezeli.
+- **Meghajtók** (a 2-es verziótól): a TVC induláskor megkeresi a tárolókat. Azonosítók: 0 NanoSD, 1 TVC256k++ USB pendrive, 2 TVC256k++ PSRAM, 3 a TVC256k++ saját flash-e (az 1-es mindig a listában van, ha a kártya ott van; a 2-es és a 3-as csak, ha a kártya szerint használható). Tulajdonságok: b0 írható (NanoSD, USB; a kártya firmware-je a PSRAM-ot és a flash-t csak olvasásra nyitja), b1 vannak könyvtárak, b2 olvasáskor levágja a `.CAS` fejlécet (mindegyik), b7 van benne adathordozó (SD kártya, pendrive). A `HELLO` után az első meghajtó a kiválasztott; a `DRIVE` választ másikat (`NOT_FOUND`: nincs ilyen a gépben), és lezárja a nyitott fájlt és a listát. Minden további művelet a kiválasztott meghajtóra vonatkozik, a saját aktuális könyvtárával. Tároló nélkül a lista üres, a fájlműveletek `NO_SD`-t kapnak.
+- A TVCnet saját flash-e nem meghajtó itt: azt a PC a TVCnet weboldalán éri el (a TVC-n át csak lassabb lenne).
+- `LIST` bejegyzése 17 byte, ahogy a NanoSD adja: név (12 byte, 8.3 alakban, szóközzel kiegészítve), típus (1: 00h könyvtár, 01h fájl), méret (4). A `.CAS` nevű fájlok méretéből a NanoSD levonja a 128 byte-os fejlécet, a TVC256k++ nem. A TVC256k++ pendrive-ján a 12 karakternél hosszabb nevek helyett a 8.3-as rövid nevük jön; a 12 karakteres, de nem 8.3-as nevekkel (pl. szóköz) a műveletek `BAD_NAME`-et kaphatnak.
 - `LIST` lapozás: egy lapon annyi bejegyzés jön, amennyi a `MAXMSG`-be fér (1024-nél 59). A NanoSD egyszerre egy bejegyzést ad, és amíg listáz, más parancsot nem fogad, ezért a TVC a lapok között nyitva tartja a listázását. Ha közben más kérés jön, a TVC leállítja a listát, és az utána küldött `LIST 1` válasza `NOT_OPEN`; a PC `LIST 0`-val kezdheti újra.
-- `READ`: a PCnet TVC 0.1 a NanoSD 64 byte-os darabjaiból rakja össze, amíg még egy darab befér, így 1024-es `MAXMSG`-nél legfeljebb 960 byte jön egyszerre.
+- `READ`: a PCnet TVC a tároló darabjaiból rakja össze (NanoSD: 64, TVC256k++: 240 byte), amíg még egy darab befér, így 1024-es `MAXMSG`-nél a NanoSD-ről legfeljebb 960, a TVC256k++-ról 960 byte jön egyszerre.
 - Egyszerre egy fájl lehet nyitva (a NanoSD is csak egyet kezel). Egy új `READ_OPEN`, `WRITE_OPEN` vagy `COPY` lezárja az előzőt.
 - A `WRITE_OPEN` teljes mérete a TVC folyamatjelzőjéhez kell.
-- `MKDIR`: a hiányzó szülő könyvtárakat is létrehozza (a NanoSD így működik).
+- `MKDIR`: a NanoSD-n a hiányzó szülő könyvtárakat is létrehozza; a TVC256k++-on a szülőnek léteznie kell.
 - `COPY`: a TVC az egész fájlt beolvassa a memóriájába, aztán kiírja. Ha nem fér el (`HELLO`: a helyi másolás legnagyobb mérete), `TOO_BIG`; ilyenkor a PC másol: letölti és visszatölti. Egy `.CAS` forrásnál a NanoSD olvasáskor levágja a fejlécet; a TVC ezt ugyanúgy újraépíti, ahogy a PC letöltéskor (5. fejezet). A cél lehet maga a forrás is (felülírással).
 - `BYE` után a TVC nem bont: megvárja, hogy a PC bontson, aztán újra `LISTEN`-nel vár.
 
@@ -138,7 +143,9 @@ Válasz (TVC -> PC):
 - A NanoSD kezelése a `unit/nanosd.tru`-ban van (a protokoll leírása a unit elején). A slotot a magnó bemenet átirányításából veszi (a NanoSD indításkor a 0B05h-ra 80h + a slot számát írja), és a firmware verziójának lekérdezésével ellenőrzi. Az 5Ah porton a NanoSD azonosítója 11, mint egy üres sloté, ezért abból nem ismerhető fel.
 - **Képernyő:** a TVCnet címe és portja (pl. `TVCnet 192.168.0.10:6464`), az állapot („Varakozas a PC-re...”, „PC csatlakozva”), az utolsó művelet a nevével és az eredményével. Átvitel közben (`READ_OPEN`, `WRITE_OPEN`, `COPY`) a művelet, a fájl neve és mérete (64 KB fölött KB-ban), a figyelmeztetés („NE KAPCSOLD KI A GEPET!”) és egy 24 karakteres folyamatjelző.
 - **ESC:** átvitel közben csak az átvitelt szakítja meg (`ABORTED`, 4.2), átvitel nélkül kilép a programból.
-- **Memória:** a program a puffereivel 19EFh-tól kb. 4E50h-ig tart (az üzenet és a válasz puffere egyenként kb. 1 KB). A helyi másolás puffere a program végétől 7DBFh-ig tart (most 12 131 byte); a mérete a `HELLO` válaszában megy. A 7E00h-7FFFh a CRC táblázata (2 x 256 byte, a program induláskor számolja ki). A program a NanoSD-t közvetlenül a portjain kezeli, ezért a NanoSD ROM-jának memóriakorlátai (C000h-FFFFh) itt nem számítanak.
+- **TVC256k++** (a 2-es verziótól): a `unit/card256.tru` a kártya saját parancsaival (a kártya RAM-jában a paraméterek, a D6h regiszterben a parancs; a fájlrendszert a kártya mikrovezérlője kezeli). A `.CAS` fájl olvasásakor a kártya is levágja a fejlécet; íráskor a kártya egy `.CAS` nevű fájl elejére saját fejlécet tesz, ezt a unit a létrehozás után egy SEEK 0-val a PC által küldött byte-okkal felülíratja, így a fájl byte-ra pontos. A meghajtók felismerését és a közös hívásokat a `unit/drives.tru` adja. A NanoSD-t a unit a kártyahelyek névtáblájából (0040h + 30h * slot, „NANOSD”) is megkeresi, mert ha egy TVC256k++ is van a gépben, a magnó átirányítást az veheti el.
+- **Képernyő:** a 2-es verziótól a fejlécben a talált tárolók is (pl. `Tarolo: NanoSD USB 256k flash`, vagy `Nincs tarolo (NanoSD, TVC256k++)`).
+- **Memória:** a program 19EFh-tól kb. 5880h-ig tart (a CAS fájl kb. 16 KB; a TVCnet menüje kb. 17,5 KB-ig tud betölteni). Az üzenet (7A00h-7DFFh), a válasz (75F0h-79F7h) és a NEXT darab (74F0h-75EFh) puffere fix címen van, nem a programban. A helyi másolás puffere a program végétől 74AFh-ig tart (most 7225 byte); a mérete a `HELLO` válaszában megy. A 7E00h-7FFFh a CRC táblázata (2 x 256 byte, a program induláskor számolja ki). A program a NanoSD-t közvetlenül a portjain kezeli, ezért a NanoSD ROM-jának memóriakorlátai (C000h-FFFFh) itt nem számítanak.
 - A vonal sebessége a TVC beállítása (a PCnet TVC 0.1-ben rögzítve `SPEED_FAST`); a PC-nek nem kell tudnia róla.
 
 ## 7. Sebesség

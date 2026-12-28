@@ -15,6 +15,8 @@ package tui
 
 import (
 	"bytes"
+	"fmt"
+	"html"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,6 +71,40 @@ func (tt *tuiTest) dump(name string) {
 	if err := os.WriteFile(path, []byte(tt.text()), 0o644); err != nil {
 		tt.t.Error(err)
 	}
+	if err := os.WriteFile(filepath.Join(tt.out, "pcnet_tui_"+name+".html"), []byte(tt.html()), 0o644); err != nil {
+		tt.t.Error(err)
+	}
+}
+
+// html a képernyő színesen, egy HTML táblázatként: ebből készül a
+// képernyőkép (pl. firefox --headless --screenshot), hogy a színek is
+// ellenőrizhetők legyenek.
+func (tt *tuiTest) html() string {
+	cells, w, h := tt.screen.GetContents()
+	hex := func(c tcell.Color, def string) string {
+		if c == tcell.ColorDefault {
+			return def
+		}
+		return fmt.Sprintf("#%06x", c.TrueColor().Hex())
+	}
+	var b strings.Builder
+	b.WriteString("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>body{margin:0;background:#000}" +
+		"pre{margin:0;font:16px/1.15 'DejaVu Sans Mono',monospace}</style></head><body><pre>")
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			c := cells[y*w+x]
+			fg, bg, _ := c.Style.Decompose()
+			r := " "
+			if len(c.Runes) > 0 {
+				r = string(c.Runes)
+			}
+			fmt.Fprintf(&b, "<span style=\"color:%s;background:%s\">%s</span>",
+				hex(fg, "#c0c0c0"), hex(bg, "#000000"), html.EscapeString(r))
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("</pre></body></html>\n")
+	return b.String()
 }
 
 func (tt *tuiTest) key(k tcell.Key) {
@@ -235,10 +271,10 @@ func TestFreeTVC(t *testing.T) {
 	}
 	tt.gotoRow(tt.a.tvc, "TUIDIR")
 	tt.key(tcell.KeyEnter)
-	tt.waitFor("TVC: /TUIDIR ")
+	tt.waitFor("NanoSD: /TUIDIR ")
 	tt.dump("konyvtar")
 	tt.key(tcell.KeyBackspace2)
-	tt.waitFor("TVC: / ")
+	tt.waitFor("NanoSD: / ")
 
 	// Kilépés ('q').
 	tt.typeText("q")

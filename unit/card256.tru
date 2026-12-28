@@ -1,0 +1,861 @@
+/*
+  Card256 unit TRSE-hez (Videoton TV Computer)
+  ============================================
+
+  A TVC256k++ kártya (Vass Sándor / dikdom,
+  https://github.com/dikdom/TVC256kplusplus) tárolóinak kezelése: az USB
+  pendrive (FAT), a kártya PSRAM-ja és saját flash-e (littlefs). A kártyán
+  egy RP2350 mikrovezérlő fut, az végzi a fájlrendszert; a TVC parancsokat
+  ad neki, mint a kártya saját ROM-ja (LOAD, SAVE, EXT parancsok).
+
+  A beszélgetés (a kártya firmware-je, v0.24: TVC-IO-main-sys.c,
+  tvc-fatfs.c, tvc-lfs.c; a ROM: Z80/tvc-func-*.asm):
+
+  - A kártya a slotja első portjain egy regiszterkészletet ad: +0 a
+    regiszter sorszáma, +1 az adata, +2 a lépésköz (minden adat olvasás vagy
+    írás után a sorszámhoz adódik; itt 0-ra állítjuk, és a végén visszaírjuk).
+  - Egy parancs: a paraméterei a kártya RAM-jába kerülnek (D900h-tól), a
+    meghajtó a C5h regiszterbe, a parancs kódja a D6h regiszterbe. A D6h
+    olvasva 00h, ha kész, 80h + hibakód, ha nem sikerült. Az eredmény a
+    kártya RAM-jában van (DA00h-tól).
+  - A kártya RAM-ja (D800h-DFFFh) a 3. lapon látszik, ha a 02h port a 3.
+    lapra az EXT-et (bővítő) kapcsolja, és a 03h port 7-6. bitje a kártya
+    slotja. A unit ezt csak a másolás idejére kapcsolja át, tiltott
+    megszakítással, utána visszaállítja (a 02h port másolata a 0003h-n, a
+    03h-é a 0B11h-n van).
+
+  A függvények neve és működése a NanoSD unitéval egyezik (Detect, Pwd,
+  ChDir, MkDir, RmDir, ListFirst/ListNext/ListStop,
+  OpenRead/ReadChunk/CloseRead, Create/Write/CloseWrite, Delete). Az
+  eltérések:
+
+  - a meghajtó a Drive változó: DRIVE_USB (a pendrive, írható), DRIVE_PSRAM,
+    DRIVE_FLASH (a kártya firmware-je ezeket csak olvasásra nyitja);
+  - a ReadChunk() legfeljebb READ_MAX, a Write() legfeljebb WRITE_MAX byte-ot
+    visz egyszerre (a NanoSD-nél 64);
+  - a .CAS fájlok olvasásakor a kártya levágja a 128 byte-os fejlécet (mint
+    a NanoSD); íráskor a Create() a fejlécet is a helyére írja, így a fájl
+    byte-ra pontosan az lesz, amit a Write()-ok adnak;
+  - az írás felülír (a NanoSD hozzáfűz);
+  - a hibakódok a kártyáéi: 80h + a FatFs vagy littlefs kódja (lásd lent).
+*/
+Unit Card256;
+
+var
+	// ----------------------------------------------------------------
+	// Eredménykódok
+	// ----------------------------------------------------------------
+	const OK : byte = $00;
+	const END_OF_LIST : byte = $01;     // ListFirst/ListNext: nincs több bejegyzés
+	// A unit saját kódjai 80h alatt vannak, mert a kártya minden 80h-FFh kódot adhat.
+	const TIMEOUT : byte = $7D;         // a kártya nem végzett időben
+	const NO_CARD : byte = $7E;         // nincs TVC256k++ (vagy a Detect() még nem futott)
+	// A kártya hibái: 80h + a FatFs kódja (FRESULT) a pendrive-on, pl.:
+	const ST_NO_FILE : byte = $84;      // nincs ilyen fájl
+	const ST_NO_PATH : byte = $85;      // nincs ilyen könyvtár
+	const ST_INVALID_NAME : byte = $86; // hibás név
+	const ST_DENIED : byte = $87;       // nem sikerült (pl. a könyvtár nem üres, betelt)
+	const ST_EXIST : byte = $88;        // már van ilyen
+	const ST_WRITE_PROTECTED : byte = $8A;
+	const ST_NOT_ENABLED : byte = $8C;  // nincs pendrive
+	// A PSRAM és a flash (littlefs) hibái: 80h + a littlefs kódja byte-ként, pl.:
+	const ST_LFS_NOENT : byte = $FE;    // nincs ilyen fájl vagy könyvtár (-2)
+	const ST_LFS_EXIST : byte = $EF;    // már van ilyen (-17)
+	const ST_LFS_READONLY : byte = $A8; // csak olvasható (a firmware saját 40-es kódja)
+
+	// Meghajtók (a C5h regiszter)
+	const DRIVE_USB : byte = 0;
+	const DRIVE_PSRAM : byte = 1;
+	const DRIVE_FLASH : byte = 2;
+
+	// A kártya parancsai (msc_command_t)
+	const CMD_OPEN : byte = $01;
+	const CMD_CLOSE : byte = $02;
+	const CMD_READ : byte = $03;
+	const CMD_WRITE : byte = $04;
+	const CMD_OPENDIR : byte = $05;
+	const CMD_CLOSEDIR : byte = $06;
+	const CMD_READDIR : byte = $07;
+	const CMD_SEEK : byte = $0A;
+	const CMD_GETCWD : byte = $0B;
+	const CMD_CHDIR : byte = $0C;
+	const CMD_MKDIR : byte = $0D;
+	const CMD_DELETE : byte = $0E;
+
+	// Regiszterek
+	const REG_DRIVE : byte = $C5;
+	const REG_MSC : byte = $D6;
+	const REG_USB : byte = $D0;         // 02h: pendrive van bedugva
+	const REG_PSRAM_VALID : byte = $C8;
+	const REG_FLASH_VALID : byte = $C9;
+
+	// Egy ReadChunk(), illetve Write() legfeljebb ennyi byte
+	const READ_MAX : byte = 240;
+	const WRITE_MAX : byte = 240;
+
+	// A kártya portja (10h, 20h, 30h, 40h); 0: nincs meg. A Detect() állítja.
+	Port : byte = 0;
+	// A használt meghajtó (DRIVE_USB, DRIVE_PSRAM, DRIVE_FLASH)
+	Drive : byte = 0;
+	// "TVC256k++" (a NanoSD unit Version-jének megfelelője)
+	Version : string = "TVC256k++";
+	// Egy könyvtárbejegyzés (ListFirst/ListNext után), mint a NanoSD-nél, 17 byte:
+	//   0-11: név 8.3 alakban, nagybetűvel, szóközzel kiegészítve (a hosszú
+	//         nevű fájloknál a rövid, 8.3-as alias)
+	//   12:   0 = könyvtár, 1 = fájl
+	//   13-16: méret, alsó byte először (a fájl teljes mérete)
+	Entry : array[17] of byte;
+	// OpenRead() után a fájl mérete, alsó byte először (.CAS fájlnál a fejléc nélkül)
+	FileSize : array[4] of byte;
+	// Ennyiszer kb. 1 ms-ot vár a kártyára (az első pendrive hozzáférés lassú)
+	TimeoutMs : integer = 10000;
+
+	// A slot (a 03h port 7-6. bitje, már a helyén) és a megszakítás állapota
+	slotBits : byte = 0;
+	intOn : byte = 0;
+	// A másolás paraméterei (az asm innen olvassa)
+	cpSrc : pointer;
+	cpDst : pointer;
+	cpLen : integer = 0;
+	// Egy byte ki/be a portokon
+	ioPort : byte = 0;
+	ioVal : byte = 0;
+	saveInc : byte = 0;
+	// A nyitott fájl és könyvtár kezelője (a kártya adja, 4 byte)
+	fileH : array[4] of byte;
+	dirH : array[4] of byte;
+	fileOpen : byte = 0;
+	dirOpen : byte = 0;
+	// Munkaterület
+	buf : array[256] of byte;
+	st : byte = 0;
+
+
+// ---------------------------------------------------------------------
+// A legalsó réteg: portok, a kártya RAM-ja
+// ---------------------------------------------------------------------
+
+/**
+Belső: egy byte ki az ioPort portra (ioVal).
+**/
+procedure outB();
+begin
+	asm("
+	ld a,[Card256_ioPort]   ;keep
+	ld c,a                  ;keep
+	ld a,[Card256_ioVal]    ;keep
+	out (c),a
+	");
+end;
+
+
+/**
+Belső: egy byte be az ioPort portról az ioVal-ba.
+**/
+procedure inB();
+begin
+	asm("
+	ld a,[Card256_ioPort]   ;keep
+	ld c,a                  ;keep
+	in a,(c)
+	ld [Card256_ioVal],a    ;keep
+	");
+end;
+
+
+/**
+Belső: cpLen byte másolása cpSrc-ről cpDst-re úgy, hogy közben a 3. lapon a
+kártya RAM-ja látszik (D800h-DFFFh). Tiltott megszakítással; a 02h és a 03h
+portot a ROM másolatából (0003h, 0B11h) állítja vissza, a megszakítás
+állapotát is.
+**/
+procedure cardCopy();
+begin
+	asm("
+	; Be voltak-e kapcsolva a megszakítások (LD A,I: a P/V az IFF2)
+	ld a,i                  ;keep
+	jp pe,c256_int_on
+	ld a,i                  ;keep
+	jp pe,c256_int_on
+	xor a                   ;keep
+	jr c256_int_save
+c256_int_on:
+	ld a,1                  ;keep
+c256_int_save:
+	ld [Card256_intOn],a    ;keep
+	di
+	; 3. lap: EXT, a bővítő kártya a slotunk
+	ld a,($0003)            ;keep
+	or $C0
+	out ($02),a
+	ld a,($0B11)            ;keep
+	and $3F
+	ld b,a                  ;keep
+	ld a,[Card256_slotBits] ;keep
+	or b
+	out ($03),a
+	ld hl,[Card256_cpSrc]   ;keep
+	ld de,[Card256_cpDst]   ;keep
+	ld bc,[Card256_cpLen]   ;keep
+	ld a,b                  ;keep
+	or c
+	jr z,c256_copy_done
+	ldir
+c256_copy_done:
+	ld a,($0003)            ;keep
+	out ($02),a
+	ld a,($0B11)            ;keep
+	out ($03),a
+	ld a,[Card256_intOn]    ;keep
+	or a
+	jr z,c256_copy_end
+	ei
+c256_copy_end:
+	");
+end;
+
+
+/**
+Belső: N byte a programból a kártya RAM-jába (CardAddr: D800h-DFFFh).
+**/
+procedure toCard(Src : pointer; CardAddr : integer; N : integer);
+begin
+	cpSrc := Src;
+	cpDst := CardAddr;
+	cpLen := N;
+	cardCopy();
+end;
+
+
+/**
+Belső: N byte a kártya RAM-jából a programba.
+**/
+procedure fromCard(CardAddr : integer; Dst : pointer; N : integer);
+begin
+	cpSrc := CardAddr;
+	cpDst := Dst;
+	cpLen := N;
+	cardCopy();
+end;
+
+
+/**
+Belső: egy regiszter írása (a lépésköz itt 0).
+**/
+procedure setReg(Reg, Val : byte);
+begin
+	ioPort := Port;
+	ioVal := Reg;
+	outB();
+	ioPort := Port + 1;
+	ioVal := Val;
+	outB();
+end;
+
+
+/**
+Belső: egy regiszter olvasása (a lépésköz itt 0).
+**/
+function getReg(Reg : byte) : byte;
+begin
+	ioPort := Port;
+	ioVal := Reg;
+	outB();
+	ioPort := Port + 1;
+	inB();
+	getReg := ioVal;
+end;
+
+
+/**
+Belső: a lépésköz mentése és 0-ra állítása.
+**/
+procedure incOff();
+begin
+	ioPort := Port + 2;
+	inB();
+	saveInc := ioVal;
+	ioVal := 0;
+	outB();
+end;
+
+
+/**
+Belső: a lépésköz visszaállítása.
+**/
+procedure incOn();
+begin
+	ioPort := Port + 2;
+	ioVal := saveInc;
+	outB();
+end;
+
+
+/**
+Kb. 1 ms várakozás.
+**/
+procedure wait1ms();
+begin
+	asm("
+	ld b,240                ;keep; 240 x 13 órajel
+c256_w1:
+	djnz c256_w1
+	");
+end;
+
+
+/**
+Belső: egy parancs a D6h regiszterbe, és várakozás az eredményre. A
+paraméterek már a kártya RAM-jában vannak (D900h-tól). OK, a kártya
+hibakódja (80h + kód) vagy TIMEOUT.
+**/
+function runCmd(Code : byte) : byte;
+var
+	res : byte;
+	ms : integer;
+begin
+	incOff();
+	setReg(REG_DRIVE, Drive);
+	setReg(REG_MSC, Code);
+	ms := 0;
+	res := $7F;
+	ioPort := Port + 1;
+	while (res = $7F) do
+	begin
+		inB();
+		if (ioVal = 0) then
+			res := OK
+		else
+		if ((ioVal & $80) <> 0) then
+			res := ioVal
+		else
+		begin
+			wait1ms();
+			inc(ms);
+			if (ms >= TimeoutMs) then
+				res := TIMEOUT;
+		end;
+	end;
+	incOn();
+	runCmd := res;
+end;
+
+
+/**
+Belső: egy szöveg (0-val lezárva, legfeljebb 250 karakter) hossz byte-tal a
+D900h-ra, és a parancs. Az eredmény (OK vagy hibakód).
+**/
+function pathCmd(Code : byte; Path : pointer) : byte;
+var
+	n : byte;
+begin
+	n := 0;
+	while ((Path[n] <> 0) and (n < 250)) do
+	begin
+		buf[n + 1] := Path[n];
+		inc(n);
+	end;
+	buf[0] := n;
+	toCard(#buf, $D900, n + 1);
+	pathCmd := runCmd(Code);
+end;
+
+
+/**
+Belső: a kezelő (4 byte) a D900h-ra.
+**/
+procedure putHandle(H : pointer);
+begin
+	toCard(H, $D900, 4);
+end;
+
+
+// ---------------------------------------------------------------------
+// A kártya megkeresése
+// ---------------------------------------------------------------------
+
+/**
+Megkeresi a kártyát a kártyahelyek névtáblájában (0040h + 30h * slot: a név
+hossza és a név, "256k++"). OK (a Port be van állítva) vagy NO_CARD.
+**/
+function Detect() : byte;
+var
+	slot, res : byte;
+	e : pointer;
+begin
+	res := NO_CARD;
+	Port := 0;
+	e := $0040;
+	for slot := 0 to 4 do
+	begin
+		if (Port = 0) then
+			if ((e[0] = 6) and (e[1] = $32)) then              // 6, "2"
+				if ((e[2] = $35) and (e[3] = $36)) then        // "56"
+					if ((e[4] = $6B) and (e[5] = $2B)) then    // "k+"
+						if (e[6] = $2B) then                   // "+"
+						begin
+							Port := (slot + 1) * 16;
+							slotBits := slot * 64;
+						end;
+		e := e + $30;
+	end;
+	if (Port <> 0) then
+		res := OK;
+	fileOpen := 0;
+	dirOpen := 0;
+	Detect := res;
+end;
+
+
+/**
+Van-e pendrive a kártya USB portján (1) vagy nincs (0). (Egyszerre egy USB
+eszköz lehet rajta: pendrive vagy egér.)
+**/
+function UsbPresent() : byte;
+var
+	res : byte;
+begin
+	res := 0;
+	if (Port <> 0) then
+	begin
+		incOff();
+		if (getReg(REG_USB) = 2) then
+			res := 1;
+		incOn();
+	end;
+	UsbPresent := res;
+end;
+
+
+/**
+Használható-e a meghajtó: DRIVE_USB: van pendrive; DRIVE_PSRAM, DRIVE_FLASH:
+a kártya szerint fel van csatolva (C8h, C9h regiszter). 1 vagy 0.
+**/
+function DriveReady(D : byte) : byte;
+var
+	res : byte;
+begin
+	res := 0;
+	if (Port <> 0) then
+	begin
+		if (D = DRIVE_USB) then
+			res := UsbPresent()
+		else
+		begin
+			incOff();
+			if (D = DRIVE_PSRAM) then
+				res := getReg(REG_PSRAM_VALID);
+			if (D = DRIVE_FLASH) then
+				res := getReg(REG_FLASH_VALID);
+			incOn();
+			if (res <> 0) then
+				res := 1;
+		end;
+	end;
+	DriveReady := res;
+end;
+
+
+// ---------------------------------------------------------------------
+// Könyvtárak
+// ---------------------------------------------------------------------
+
+/**
+Az aktuális könyvtár (pl. "/GAMES") a Buf-ba, 0-val lezárva (legalább 128
+byte kell). OK vagy hibakód.
+**/
+function Pwd(Buf : pointer) : byte;
+var
+	n, i, res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		res := runCmd(CMD_GETCWD);
+		if (res = OK) then
+		begin
+			fromCard($DA00, #buf, 128);
+			n := buf[0];
+			if (n > 126) then
+				n := 126;
+			if (n = 0) then
+			begin
+				Buf[0] := $2F;
+				Buf[1] := 0;
+			end
+			else
+			begin
+				for i := 0 to n do
+					Buf[i] := buf[i + 1];
+				Buf[n] := 0;
+			end;
+		end;
+	end;
+	Pwd := res;
+end;
+
+
+/**
+Könyvtárváltás (abszolút vagy relatív, ".." is). OK vagy ST_NO_PATH.
+**/
+function ChDir(Path : pointer) : byte;
+var
+	res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+		res := pathCmd(CMD_CHDIR, Path);
+	ChDir := res;
+end;
+
+
+/**
+Könyvtár létrehozása (a szülőnek léteznie kell). OK, ST_EXIST vagy hibakód.
+**/
+function MkDir(Path : pointer) : byte;
+var
+	res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+		res := pathCmd(CMD_MKDIR, Path);
+	MkDir := res;
+end;
+
+
+/**
+Üres könyvtár törlése. OK vagy hibakód (ST_DENIED: nem üres).
+**/
+function RmDir(Path : pointer) : byte;
+var
+	res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+		res := pathCmd(CMD_DELETE, Path);
+	RmDir := res;
+end;
+
+
+/**
+Fájl törlése. OK vagy ST_NO_FILE.
+**/
+function Delete(Path : pointer) : byte;
+var
+	res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+		res := pathCmd(CMD_DELETE, Path);
+	Delete := res;
+end;
+
+
+/**
+Belső: a következő bejegyzés az Entry-be (a könyvtár nyitva).
+**/
+function readEntry() : byte;
+var
+	n, i, k, ch, res : byte;
+	p : pointer;
+begin
+	putHandle(#dirH);
+	res := runCmd(CMD_READDIR);
+	if (res = OK) then
+	begin
+		// DA00h: a név (hossz + karakterek), DB00h: attribútum, DB01h: méret,
+		// DB05h: a 8.3-as alias (hossz + karakterek), ha a név 12-nél hosszabb.
+		fromCard($DA00, #buf, 256);
+		n := buf[0];
+		if (n = 0) then
+			res := END_OF_LIST
+		else
+		begin
+			p := #buf;
+			p := p + 1;
+			if (n > 12) then
+			begin
+				fromCard($DB05, #buf, 14);
+				n := buf[0];
+				if (n > 12) then
+					n := 12;
+			end;
+			for i := 0 to 12 do
+				Entry[i] := $20;
+			// (A TRSE for ciklusa 0-nál 256-szor futna.)
+			if (n <> 0) then
+				for i := 0 to n do
+				begin
+					ch := p[i];
+					if ((ch >= 97) and (ch <= 122)) then
+						ch := ch - 32;
+					Entry[i] := ch;
+				end;
+			fromCard($DB00, #buf, 5);
+			Entry[12] := 1;
+			k := buf[0] & $10;
+			if (k <> 0) then
+				Entry[12] := 0;
+			Entry[13] := buf[1];
+			Entry[14] := buf[2];
+			Entry[15] := buf[3];
+			Entry[16] := buf[4];
+		end;
+	end;
+	readEntry := res;
+end;
+
+
+/**
+Belső: a nyitott könyvtár lezárása.
+**/
+procedure closeDir();
+begin
+	if (dirOpen = 1) then
+	begin
+		putHandle(#dirH);
+		st := runCmd(CMD_CLOSEDIR);
+	end;
+	dirOpen := 0;
+end;
+
+
+/**
+Az aktuális könyvtár első bejegyzése az Entry-be. OK, END_OF_LIST (üres
+könyvtár) vagy hibakód. A NanoSD-vel ellentétben a lista közben más hívás is
+mehet; a végén (vagy a ListStop()-pal) a kártyán lezárul.
+**/
+function ListFirst() : byte;
+var
+	res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		closeDir();
+		buf[0] := 1;
+		buf[1] := $2E;    // "."
+		toCard(#buf, $D900, 2);
+		res := runCmd(CMD_OPENDIR);
+		if (res = OK) then
+		begin
+			fromCard($DA00, #dirH, 4);
+			dirOpen := 1;
+			res := readEntry();
+			if (res <> OK) then
+				closeDir();
+		end;
+	end;
+	ListFirst := res;
+end;
+
+
+/**
+A következő bejegyzés az Entry-be. OK, END_OF_LIST vagy hibakód.
+**/
+function ListNext() : byte;
+var
+	res : byte;
+begin
+	res := END_OF_LIST;
+	if (dirOpen = 1) then
+	begin
+		res := readEntry();
+		if (res <> OK) then
+			closeDir();
+	end;
+	ListNext := res;
+end;
+
+
+/**
+A lista félbehagyása.
+**/
+procedure ListStop();
+begin
+	closeDir();
+end;
+
+
+// ---------------------------------------------------------------------
+// Olvasás
+// ---------------------------------------------------------------------
+
+/**
+Belső: fájl megnyitása (Mode: 1 olvasás, 0Ah írás felülírással); a kezelő a
+fileH-ba, a méret a FileSize-ba.
+**/
+function openFile(Path : pointer; Mode : byte) : byte;
+var
+	n, res : byte;
+begin
+	res := NO_CARD;
+	if (Port <> 0) then
+	begin
+		// D900h: mód, típus (írásnál 11h), a név hossza, a név
+		n := 0;
+		while ((Path[n] <> 0) and (n < 250)) do
+		begin
+			buf[n + 3] := Path[n];
+			inc(n);
+		end;
+		buf[0] := Mode;
+		buf[1] := $11;
+		buf[2] := n;
+		toCard(#buf, $D900, n + 3);
+		res := runCmd(CMD_OPEN);
+		if (res = OK) then
+		begin
+			fromCard($DA00, #buf, 8);
+			fileH[0] := buf[0];
+			fileH[1] := buf[1];
+			fileH[2] := buf[2];
+			fileH[3] := buf[3];
+			FileSize[0] := buf[4];
+			FileSize[1] := buf[5];
+			FileSize[2] := buf[6];
+			FileSize[3] := buf[7];
+			fileOpen := 1;
+		end;
+	end;
+	openFile := res;
+end;
+
+
+/**
+Fájl megnyitása olvasásra. OK (a FileSize-ban a méret), ST_NO_FILE vagy más
+hibakód. Egy .CAS fájlnál a kártya a 128 byte-os fejlécet levágja (az első
+byte-ja 01h vagy 11h kell legyen, különben 95h a hiba).
+**/
+function OpenRead(Path : pointer) : byte;
+begin
+	OpenRead := openFile(Path, 1);
+end;
+
+
+/**
+A nyitott fájl következő darabja (legfeljebb READ_MAX byte) a Buf-ba. A
+beolvasott byte-ok számát adja; 0: vége a fájlnak, vagy hiba.
+**/
+function ReadChunk(Buf : pointer) : byte;
+var
+	n : byte;
+begin
+	n := 0;
+	if (fileOpen = 1) then
+	begin
+		// D900h: a kezelő, D904h: a kért byte-ok száma (2)
+		buf[0] := fileH[0];
+		buf[1] := fileH[1];
+		buf[2] := fileH[2];
+		buf[3] := fileH[3];
+		buf[4] := READ_MAX;
+		buf[5] := 0;
+		toCard(#buf, $D900, 6);
+		if (runCmd(CMD_READ) = OK) then
+		begin
+			// DA00h: a beolvasott byte-ok száma (2), DA02h: a byte-ok
+			fromCard($DA00, #buf, 2);
+			n := buf[0];
+			if (n <> 0) then
+				fromCard($DA02, Buf, n);
+		end;
+	end;
+	ReadChunk := n;
+end;
+
+
+/**
+A nyitott fájl lezárása.
+**/
+function CloseRead() : byte;
+var
+	res : byte;
+begin
+	res := OK;
+	if (fileOpen = 1) then
+	begin
+		putHandle(#fileH);
+		res := runCmd(CMD_CLOSE);
+	end;
+	fileOpen := 0;
+	CloseRead := res;
+end;
+
+
+// ---------------------------------------------------------------------
+// Írás
+// ---------------------------------------------------------------------
+
+/**
+Fájl létrehozása írásra; egy létezőt felülír. Az FType csak a NanoSD unittal
+egyező hívás miatt van itt: a fájlba az kerül, amit a Write()-ok adnak. (A
+kártya egy .CAS nevű fájl elejére maga ír egy 128 byte-os fejlécet; a
+Create() ezért utána a fájl elejére áll, így a Write()-ok a saját
+fejlécükkel felülírják. Egy 128 byte-nál rövidebb .CAS fájlnál a kártya
+fejlécéből marad a végén.) Pont nélküli névhez a kártya ".cas"-t tesz.
+**/
+function Create(Path : pointer; FType : byte) : byte;
+var
+	res : byte;
+begin
+	res := openFile(Path, $0A);    // FA_WRITE + FA_CREATE_ALWAYS
+	if (res = OK) then
+	begin
+		// SEEK 0: D900h a kezelő, D904h a hely (4)
+		buf[0] := fileH[0];
+		buf[1] := fileH[1];
+		buf[2] := fileH[2];
+		buf[3] := fileH[3];
+		buf[4] := 0;
+		buf[5] := 0;
+		buf[6] := 0;
+		buf[7] := 0;
+		toCard(#buf, $D900, 8);
+		res := runCmd(CMD_SEEK);
+	end;
+	Create := res;
+end;
+
+
+/**
+Legfeljebb WRITE_MAX byte írása a Create()-tel nyitott fájlba. OK vagy
+hibakód.
+**/
+function Write(Buf : pointer; Len : byte) : byte;
+var
+	res : byte;
+begin
+	res := NO_CARD;
+	if (fileOpen = 1) then
+	begin
+		res := OK;
+		if (Len > WRITE_MAX) then
+			Len := WRITE_MAX;
+		if (Len <> 0) then
+		begin
+			// D900h: a kezelő, D904h: a hossz (2), D906h: a byte-ok
+			buf[0] := fileH[0];
+			buf[1] := fileH[1];
+			buf[2] := fileH[2];
+			buf[3] := fileH[3];
+			buf[4] := Len;
+			buf[5] := 0;
+			toCard(#buf, $D900, 6);
+			toCard(Buf, $D906, Len);
+			res := runCmd(CMD_WRITE);
+		end;
+	end;
+	Write := res;
+end;
+
+
+/**
+Az írásra nyitott fájl lezárása.
+**/
+function CloseWrite() : byte;
+begin
+	CloseWrite := CloseRead();
+end;
+
+end.

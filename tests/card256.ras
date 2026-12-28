@@ -1,0 +1,167 @@
+program Card256Test;
+/*
+  Teszt: a Card256 unit (TVC256k++) a freeTVC emulációjával: a pendrive egy
+  mappa a PC-n (--card256-usb), ezt a tesztfuttató a végén meg is nézi. A
+  kártya a 3. slotban van, a NanoSD a 0.-ban: a NanoSD ROM-ja inicializál
+  előbb, a magnó átirányítást (0B05h) a TVC256k++ veszi el, így a
+  NanoSD::Detect() csak a névtáblából találhatja meg.
+
+  Eredmények a 7000h-tól:
+
+    7000  Detect, 7001 Port, 7002 UsbPresent, 7003 DriveReady(FLASH)
+    7004  Pwd, a szöveg a 7100h-tól
+    7005  MkDir TESZT, 7006 ChDir TESZT
+    7007  Create ADAT.BIN, 7008-7009 a két Write (240 + 60), 700A CloseWrite
+    700B  OpenRead ADAT.BIN, 700C-700F FileSize, 7010-7011 a beolvasott
+          byte-ok száma, 7012 1, ha egyezik, 7013 CloseRead
+    7014  Create PROG.CAS (a saját fejlécével), 7015 Write, 7016 CloseWrite
+    7017  OpenRead PROG.CAS, 7018-7019 a méret (fejléc nélkül 36),
+          701A 1, ha a beolvasott byte-ok a fejléc utániak
+    701B  a TESZT könyvtár bejegyzéseinek száma, a bejegyzések a 7400h-tól
+    701C  Delete TORLES.BIN, 701D MkDir URES, 701E RmDir URES,
+    701F  RmDir TESZT (nem üres: hiba), 7020 ChDir ..
+    7021  a flash meghajtó bejegyzéseinek száma (a gyökérben)
+    7022  NanoSD::Detect, 7023 NanoSD::Port (a 0. slot: 10h)
+    7024  OpenRead NINCS.BIN (hiba)
+*/
+@use "../unit/card256"
+@use "../unit/nanosd"
+
+var
+	r : array[64] of byte at $7000;
+	pwdBuf : array[128] of byte at $7100;
+	readBuf : array[512] of byte at $7200;
+	entries : array[256] of byte at $7400;
+	data : array[300] of byte;
+	cas : array[164] of byte;
+	nTeszt : string = "TESZT";
+	nAdat : string = "ADAT.BIN";
+	nProg : string = "PROG.CAS";
+	nUres : string = "URES";
+	nTesztAbs : string = "/TESZT";
+	nTorles : string = "TORLES.BIN";
+	nNincs : string = "NINCS.BIN";
+	nUp : string = "..";
+	i, n, k, same, cnt : byte;
+	count : integer;
+	p : pointer;
+
+begin
+	asm(" ei");
+	for count := 0 to 300 do
+		data[count] := lo(count) * 5 + 1;
+
+	r[0] := Card256::Detect();
+	r[1] := Card256::Port;
+	r[2] := Card256::UsbPresent();
+	r[3] := Card256::DriveReady(Card256::DRIVE_FLASH);
+	Card256::Drive := Card256::DRIVE_USB;
+	r[4] := Card256::Pwd(#pwdBuf);
+	r[5] := Card256::MkDir(#nTeszt);
+	r[6] := Card256::ChDir(#nTeszt);
+
+	// --- 300 byte két darabban --------------------------------------------------
+	r[7] := Card256::Create(#nAdat, 0);
+	r[8] := Card256::Write(#data, 240);
+	p := #data;
+	p := p + 240;
+	r[9] := Card256::Write(p, 60);
+	r[$0A] := Card256::CloseWrite();
+
+	// --- Visszaolvasás ------------------------------------------------------------
+	r[$0B] := Card256::OpenRead(#nAdat);
+	for k := 0 to 4 do
+		r[$0C + k] := Card256::FileSize[k];
+	count := 0;
+	p := #readBuf;
+	n := Card256::ReadChunk(p);
+	while (n <> 0) do
+	begin
+		count := count + n;
+		p := p + n;
+		n := Card256::ReadChunk(p);
+	end;
+	r[$10] := lo(count);
+	r[$11] := hi(count);
+	same := 1;
+	for count := 0 to 300 do
+		if (readBuf[count] <> data[count]) then
+			same := 0;
+	r[$12] := same;
+	r[$13] := Card256::CloseRead();
+
+	// --- .CAS a saját fejlécével: 128 byte fejléc, 16 byte programfejléc, 20 byte ---
+	for i := 0 to 164 do
+		cas[i] := 0;
+	cas[0] := $11;
+	cas[2] := 1;
+	cas[4] := 36;
+	cas[$81] := 1;
+	cas[$82] := 20;
+	for i := 0 to 20 do
+		cas[$90 + i] := $40 + i;
+	r[$14] := Card256::Create(#nProg, 0);
+	r[$15] := Card256::Write(#cas, 164);
+	r[$16] := Card256::CloseWrite();
+	r[$17] := Card256::OpenRead(#nProg);
+	r[$18] := Card256::FileSize[0];
+	r[$19] := Card256::FileSize[1];
+	n := Card256::ReadChunk(#readBuf);
+	Card256::CloseRead();
+	same := 0;
+	if (n = 36) then
+	begin
+		same := 1;
+		for i := 0 to 36 do
+			if (readBuf[i] <> cas[128 + i]) then
+				same := 0;
+	end;
+	r[$1A] := same;
+
+	// --- Törlésre: egy 10 byte-os fájl --------------------------------------------
+	Card256::Create(#nTorles, 0);
+	Card256::Write(#data, 10);
+	Card256::CloseWrite();
+
+	// --- Lista ---------------------------------------------------------------------
+	cnt := 0;
+	p := #entries;
+	n := Card256::ListFirst();
+	while (n = Card256::OK) do
+	begin
+		for k := 0 to 17 do
+			p[k] := Card256::Entry[k];
+		p := p + 17;
+		inc(cnt);
+		n := Card256::ListNext();
+	end;
+	r[$1B] := cnt;
+
+	r[$1C] := Card256::Delete(#nTorles);
+	r[$1D] := Card256::MkDir(#nUres);
+	r[$1E] := Card256::RmDir(#nUres);
+	r[$1F] := Card256::RmDir(#nTesztAbs);
+	r[$20] := Card256::ChDir(#nUp);
+
+	// --- A kártya flash-e ------------------------------------------------------------
+	Card256::Drive := Card256::DRIVE_FLASH;
+	cnt := 0;
+	n := Card256::ListFirst();
+	while (n = Card256::OK) do
+	begin
+		inc(cnt);
+		n := Card256::ListNext();
+	end;
+	r[$21] := cnt;
+	Card256::Drive := Card256::DRIVE_USB;
+
+	// --- A NanoSD a névtáblából --------------------------------------------------------
+	r[$22] := NanoSD::Detect();
+	r[$23] := NanoSD::Port;
+	r[$24] := Card256::OpenRead(#nNincs);
+
+	asm("
+test_done:
+	jr test_done
+	");
+end.

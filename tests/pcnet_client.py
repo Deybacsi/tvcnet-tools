@@ -24,7 +24,7 @@ import sys
 import time
 
 # Műveletek (a kérés OP mezője)
-HELLO, BYE = 0x01, 0x02
+HELLO, BYE, DRIVE = 0x01, 0x02, 0x03
 PWD, CD, LIST, MKDIR, RMDIR, DELETE = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 READ_OPEN, READ, READ_CLOSE = 0x20, 0x21, 0x22
 WRITE_OPEN, WRITE, WRITE_CLOSE = 0x30, 0x31, 0x32
@@ -111,18 +111,29 @@ class Pcnet:
         st, d = self.request(HELLO, bytes([1]))
         if st != OK:
             return st, None
+        # 2-es verzió: verzió, MAXMSG, program, másolás max, meghajtók
         info = {"version": d[0], "maxmsg": d[1] | d[2] << 8}
         pos = 3
         n = d[pos]
         info["program"] = d[pos + 1:pos + 1 + n].decode("latin-1")
         pos += 1 + n
-        info["sd"] = d[pos]
-        pos += 1
-        n = d[pos]
-        info["nanosd"] = d[pos + 1:pos + 1 + n].decode("latin-1")
-        pos += 1 + n
         info["copymax"] = d[pos] | d[pos + 1] << 8
-        info["rest"] = d[pos + 2:]
+        pos += 2
+        drives = []
+        count = d[pos]
+        pos += 1
+        for _ in range(count):
+            kind, flags = d[pos], d[pos + 1]
+            pos += 2
+            n = d[pos]
+            name = d[pos + 1:pos + 1 + n].decode("latin-1")
+            pos += 1 + n
+            n = d[pos]
+            about = d[pos + 1:pos + 1 + n].decode("latin-1")
+            pos += 1 + n
+            drives.append((kind, flags, name, about))
+        info["drives"] = drives
+        info["rest"] = d[pos:]
         self.maxmsg = info["maxmsg"]
         return st, info
 
@@ -231,11 +242,22 @@ def main():
 
         # --- HELLO ------------------------------------------------------------
         st, info = pc.hello()
-        check("HELLO", st == OK and info["version"] == 1 and info["maxmsg"] == 1024 and info["sd"] == 1
-              and info["nanosd"].startswith("NanoSD") and info["copymax"] > 8000 and info["rest"] == b"",
+        # Egy meghajtó: NanoSD (0), írható + könyvtárak + .CAS fejléc levágás (7), SD van (80h)
+        check("HELLO", st == OK and info["version"] == 2 and info["maxmsg"] == 1024
+              and len(info["drives"]) == 1 and info["drives"][0][:3] == (0, 0x87, "NanoSD")
+              and info["drives"][0][3].startswith("NanoSD") and info["copymax"] > 7000 and info["rest"] == b"",
               f"{st} {info}")
         print(f"PCnet: HELLO adatai: {info}", flush=True)
         monitor.screenshot(shots / "pcnet_csatlakozva.png")
+
+        # --- DRIVE: a NanoSD van, a TVC256k++ USB-je (1) nincs ------------------
+        st, _ = pc.request(DRIVE, bytes([0]))
+        check("DRIVE NanoSD", st == OK, st)
+        st, _ = pc.request(DRIVE, bytes([1]))
+        check("DRIVE nem létező: NOT_FOUND", st == NOT_FOUND, st)
+        st, _ = pc.request(DRIVE, b"")
+        check("DRIVE adat nélkül: BAD_REQUEST", st == 6, st)
+        pc.request(DRIVE, bytes([0]))
 
         # --- PWD, MKDIR, CD ---------------------------------------------------
         st, d = pc.request(PWD)

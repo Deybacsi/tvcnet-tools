@@ -29,6 +29,7 @@ import (
 	"github.com/rivo/tview"
 
 	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/discover"
+	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/flash"
 	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/proto"
 	"github.com/Deybacsi/tvcnet-tools/pcnet/pc/internal/xfer"
 )
@@ -39,7 +40,15 @@ type Options struct {
 	StartDir string        // a PC panel kezdő mappája; üres: az aktuális mappa
 	Screen   tcell.Screen  // nil: a valódi terminál (a teszt szimulált képernyőt ad)
 	Wait     time.Duration // a kapcsolódás újrapróbálásának ideje (alapból 15 s)
+	// A TVCnet weboldala (gép vagy gép:port) a flash-hez; üres: a PCnet címének gépe, a 80-as port
+	HTTP string
 }
+
+// A jobb panel meghajtói
+const (
+	driveTVC   = iota // a TVC kártyája a PCnet TVC-n keresztül
+	driveFlash        // a TVCnet saját flash-e a weboldal API-ján
+)
 
 // Az oldalak (tview.Pages) nevei. A "main" a két panel, a többi ablak fölötte.
 const (
@@ -60,8 +69,12 @@ type app struct {
 	tvc    *panel
 	active *panel
 
-	addr string        // a kapcsolat címe
-	sess *xfer.Session // nil, ha nincs kapcsolat
+	addr  string        // a kapcsolat címe
+	conn  *proto.Conn   // a PCnet TVC kapcsolat; nil, ha nincs
+	sess  *xfer.Session // a PCnet TVC munkamenete; nil, ha nincs kapcsolat
+	flash *xfer.Session // a TVCnet flash munkamenete; nil, amíg nem választották
+	fc    *flash.Client
+	drive int // a jobb panel meghajtója: driveTVC vagy driveFlash
 
 	busy     atomic.Bool // fut-e egy hálózati művelet
 	cancel   atomic.Bool // ESC-et ütöttek a művelet alatt
@@ -77,6 +90,7 @@ func Run(opts Options) error {
 	if opts.Wait == 0 {
 		opts.Wait = 15 * time.Second
 	}
+	applyTheme()
 	a := &app{opts: opts, tv: tview.NewApplication()}
 	if opts.Screen != nil {
 		a.tv.SetScreen(opts.Screen)
@@ -106,17 +120,162 @@ func Run(opts Options) error {
 	return err
 }
 
+// cur a jobb panel meghajtójának munkamenete (nil: nincs kapcsolat).
+func (a *app) cur() *xfer.Session {
+	if a.drive == driveFlash {
+		return a.flash
+	}
+	return a.sess
+}
+
+// flashHost a TVCnet weboldalának címe; üres, ha még nem ismert.
+func (a *app) flashHost() string {
+	if a.opts.HTTP != "" {
+		return a.opts.HTTP
+	}
+	if a.addr != "" {
+		return flash.HostOf(a.addr)
+	}
+	return ""
+}
+
+// useTVC: a jobb panel a TVC egy meghajtója (az Info.Drives indexe; -1: a
+// kiválasztott marad).
+func (a *app) useTVC(idx int) {
+	a.drive = driveTVC
+	a.tvc.label = "TVC"
+	if a.sess == nil {
+		a.setHeader()
+		a.tvc.setItems(nil, "/", "")
+		a.message("Nincs kapcsolat a PCnet TVC-vel.")
+		return
+	}
+	if idx < 0 || idx == a.conn.Drive {
+		a.tvc.label = a.driveLabel()
+		a.setHeader()
+		a.loadTVC(a.sess.Cwd(), "")
+		return
+	}
+	s := a.sess
+	var entries []proto.Entry
+	a.work("Meghajtó", func() error {
+		if err := a.conn.SelectDrive(idx); err != nil {
+			return err
+		}
+		if err := s.Resync(); err != nil {
+			return err
+		}
+		var err error
+		entries, err = s.ListDir(s.Cwd())
+		return err
+	}, func(err error) error {
+		a.tvc.label = a.driveLabel()
+		a.setHeader()
+		if proto.IsStatus(err, proto.NoSD) {
+			a.tvc.setItems(nil, "/", "")
+			a.message("%v", err)
+			return nil
+		}
+		if err == nil {
+			a.tvc.setItems(entries, s.Cwd(), "")
+		}
+		return err
+	})
+}
+
+// driveLabel a jobb panel felirata a TVC kiválasztott meghajtójához.
+func (a *app) driveLabel() string {
+	if a.conn != nil {
+		if d := a.conn.Current(); d != nil {
+			return d.Name
+		}
+	}
+	return "TVC"
+}
+
+// useFlash: a jobb panel a TVCnet flash-e.
+func (a *app) useFlash() {
+	host := a.flashHost()
+	if host == "" {
+		a.message("A TVCnet címe még nem ismert.")
+		return
+	}
+	if a.flash == nil {
+		a.fc = flash.New(host)
+		s, _ := xfer.New(a.fc) // a flash Pwd-je nem ad hibát
+		s.Progress = a.onProgress
+		s.Ask = a.onAsk
+		s.Canceled = a.cancel.Load
+		s.Notice = func(msg string) { a.tv.QueueUpdateDraw(func() { a.message("%s", msg) }) }
+		a.flash = s
+	}
+	a.drive = driveFlash
+	a.tvc.label = "Flash"
+	a.loadTVC("/", "")
+}
+
+// chooseDrive a jobb panel meghajtójának kiválasztása (F9 vagy d).
+func (a *app) chooseDrive() {
+	list := tview.NewList()
+	current := 0
+	if a.conn == nil {
+		list.AddItem("TVC", "nincs kapcsolat a PCnet TVC-vel", '1', func() {
+			a.closeDialog()
+			a.useTVC(-1)
+		})
+	} else {
+		if len(a.conn.Info.Drives) == 0 {
+			list.AddItem("TVC", "a TVC-ben nincs tároló (NanoSD, TVC256k++)", '1', func() {
+				a.closeDialog()
+				a.useTVC(-1)
+			})
+		}
+		for i, d := range a.conn.Info.Drives {
+			about := d.About
+			if d.Flags&proto.DriveReady == 0 {
+				about += ", üres"
+			}
+			if d.Flags&proto.DriveWritable == 0 {
+				about += ", csak olvasható"
+			}
+			idx := i
+			list.AddItem("TVC: "+d.Name, about, rune('1'+i), func() {
+				a.closeDialog()
+				a.useTVC(idx)
+			})
+			if a.drive == driveTVC && i == a.conn.Drive {
+				current = i
+			}
+		}
+	}
+	list.AddItem("TVCnet flash", "a TVCnet saját tárolója (a weboldalán át, a TVC nélkül is)", 'f', func() {
+		a.closeDialog()
+		a.useFlash()
+	})
+	list.SetBorder(true).SetTitle(" Jobb panel: meghajtó ")
+	dialogList(list)
+	if a.drive == driveFlash {
+		current = list.GetItemCount() - 1
+	}
+	list.SetCurrentItem(current)
+	list.SetDoneFunc(a.closeDialog)
+	a.dialog(list, 66, 2*list.GetItemCount()+2)
+}
+
 // build összerakja a képernyőt: fejléc, a két panel, állapotsor, billentyűk.
 func (a *app) build() {
+	// Fejléc: fekete a ciánon, mint az MC menüsora.
 	a.header = tview.NewTextView().SetDynamicColors(true)
-	a.header.SetBackgroundColor(tcell.ColorDarkCyan)
+	a.header.SetBackgroundColor(colBar)
+	a.header.SetTextColor(tcell.ColorBlack)
 	a.status = tview.NewTextView().SetDynamicColors(true)
+	a.status.SetTextColor(colDir)
 	// Csak az F billentyűk, sorrendben; a többi (Tab, Enter, Insert, a betűs
 	// párok, Shift+F6: átnevezés) a README-ben van leírva.
-	keys := tview.NewTextView().SetDynamicColors(true).SetText(
-		" [yellow]F2[-] frissít  [yellow]F5[-] másol  [yellow]F6[-] áthelyez  " +
-			"[yellow]F7[-] új könyvtár  [yellow]F8[-] töröl  [yellow]F10[-] kilép")
-	keys.SetBackgroundColor(tcell.ColorDarkBlue)
+	keys := tview.NewTextView().SetDynamicColors(true).SetText(keyBar(
+		"F2", "Frissít", "F5", "Másol", "F6", "Áthelyez", "F7", "Új könyvtár", "F8", "Töröl", "F9", "Meghajtó",
+		"F10", "Kilép"))
+	keys.SetBackgroundColor(tcell.ColorBlack)
 
 	a.pc = newPanel(false)
 	a.tvc = newPanel(true)
@@ -142,10 +301,15 @@ func (a *app) build() {
 func (a *app) focus(p *panel) {
 	a.active = p
 	for _, q := range []*panel{a.pc, a.tvc} {
+		// A kijelölő sáv csak az aktív panelen látszik, mint az MC-ben.
 		if q == p {
-			q.table.SetBorderColor(tcell.ColorYellow)
+			q.table.SetBorderColor(colActive)
+			q.table.SetTitleColor(colMarked)
+			q.table.SetSelectedStyle(tcell.StyleDefault.Background(colBar).Foreground(tcell.ColorBlack))
 		} else {
-			q.table.SetBorderColor(tcell.ColorGray)
+			q.table.SetBorderColor(colBorder)
+			q.table.SetTitleColor(colBorder)
+			q.table.SetSelectedStyle(tcell.StyleDefault.Background(colPanel).Foreground(colFile))
 		}
 	}
 	a.tv.SetFocus(p.table)
@@ -160,17 +324,28 @@ func (a *app) other(p *panel) *panel {
 
 // setHeader a fejléc: a kapcsolat adatai.
 func (a *app) setHeader() {
-	if a.sess == nil {
-		a.header.SetText(" PCnet  [red]nincs kapcsolat[-]")
+	if a.drive == driveFlash && a.fc != nil {
+		a.header.SetText(fmt.Sprintf(" TVCnet flash %s | szabad: %s / %s", tview.Escape(a.flashHost()),
+			formatSize(int64(a.fc.Free)), formatSize(int64(a.fc.Total))))
 		return
 	}
-	i := a.sess.C.Info
-	sd := "van"
-	if !i.SD {
-		sd = "[red]nincs[-]"
+	if a.conn == nil {
+		a.header.SetText(" PCnet  [maroon]nincs kapcsolat[-]")
+		return
 	}
-	a.header.SetText(fmt.Sprintf(" TVCnet %s | PCnet TVC %s | %s | SD: %s",
-		tview.Escape(a.addr), tview.Escape(i.Program), tview.Escape(i.NanoSD), sd))
+	i := a.conn.Info
+	drv := "[maroon]nincs tároló[-]"
+	if d := a.conn.Current(); d != nil {
+		drv = tview.Escape(d.Name) + " (" + tview.Escape(d.About) + ")"
+		if d.Flags&proto.DriveReady == 0 {
+			drv += " [maroon]üres[-]"
+		}
+		if d.Flags&proto.DriveWritable == 0 {
+			drv += " csak olvasható"
+		}
+	}
+	a.header.SetText(fmt.Sprintf(" TVCnet %s | PCnet TVC %s | %s",
+		tview.Escape(a.addr), tview.Escape(i.Program), drv))
 }
 
 // message egy sor az állapotsorban.
@@ -227,6 +402,9 @@ func (a *app) onKey(ev *tcell.EventKey) *tcell.EventKey {
 	case tcell.KeyF2:
 		a.refresh()
 		return nil
+	case tcell.KeyF9:
+		a.chooseDrive()
+		return nil
 	case tcell.KeyF10:
 		a.tv.Stop()
 		return nil
@@ -250,6 +428,8 @@ func (a *app) onKey(ev *tcell.EventKey) *tcell.EventKey {
 			a.refresh()
 		case 'q':
 			a.tv.Stop()
+		case 'd':
+			a.chooseDrive()
 		case ' ':
 			a.toggleMark(p)
 		default:
@@ -275,7 +455,10 @@ func (a *app) work(title string, fn func() error, done func(error) error) {
 	a.cancel.Store(false)
 	a.progress = tview.NewTextView().SetDynamicColors(true)
 	a.progress.SetBorder(true).SetTitle(" " + title + " ")
-	a.progress.SetText("\n Várakozás a TVC-re...\n\n [gray]ESC: megszakítás[-]")
+	dialogBox(a.progress.Box)
+	a.progress.SetBackgroundColor(colDialog) // a TextView saját háttere is (nem csak a Box-é)
+	a.progress.SetTextColor(colDialogFg)
+	a.progress.SetText("\n Várakozás a TVC-re...\n\n [navy]ESC: megszakítás[-]")
 	a.pages.AddPage(pageProgress, center(a.progress, 60, 8), true, true)
 	go func() {
 		err := fn()
@@ -299,7 +482,7 @@ func (a *app) handleErr(err error) {
 	case errors.As(err, &ce):
 		if a.sess != nil {
 			a.sess.C.Close()
-			a.sess = nil
+			a.sess, a.conn = nil, nil
 		}
 		a.setHeader()
 		a.choose("A kapcsolat megszakadt:\n"+err.Error(), []string{"Újrakapcsolódás", "Kilépés"}, func(i int) {
@@ -330,7 +513,7 @@ func (a *app) onProgress(p xfer.Progress) {
 		bar, pct := "", ""
 		if p.Total > 0 {
 			n := int(p.Done * width / p.Total)
-			bar = "[green]" + strings.Repeat("█", n) + "[gray]" + strings.Repeat("░", width-n) + "[-]"
+			bar = "[navy]" + strings.Repeat("█", n) + "[gray]" + strings.Repeat("░", width-n) + "[-]"
 			pct = fmt.Sprintf("%3d%%", p.Done*100/p.Total)
 		}
 		speed, rest := "", ""
@@ -343,7 +526,7 @@ func (a *app) onProgress(p xfer.Progress) {
 			}
 		}
 		a.progress.SetTitle(" " + p.Op + " ")
-		a.progress.SetText(fmt.Sprintf("\n %s\n %s %s\n %d / %d byte   %s   %s\n\n [gray]ESC: megszakítás[-]",
+		a.progress.SetText(fmt.Sprintf("\n %s\n %s %s\n %d / %d byte   %s   %s\n\n [navy]ESC: megszakítás[-]",
 			tview.Escape(p.Name), bar, pct, p.Done, p.Total, speed, rest))
 	})
 }
@@ -353,7 +536,7 @@ func (a *app) onProgress(p xfer.Progress) {
 func (a *app) onAsk(target string) xfer.Answer {
 	answer := make(chan xfer.Answer, 1)
 	a.tv.QueueUpdateDraw(func() {
-		m := tview.NewModal().
+		m := newModal().
 			SetText(target + "\nmár létezik. Felülírjam?").
 			AddButtons([]string{"Igen", "Nem", "Mindet", "Egyiket sem"}).
 			SetDoneFunc(func(i int, _ string) {
@@ -390,7 +573,7 @@ func (a *app) connect() {
 	a.work("TVCnet keresése", func() error {
 		devs = discover.Find(context.Background(), false, func(step string) {
 			a.tv.QueueUpdateDraw(func() {
-				a.progress.SetText("\n Keresés: " + tview.Escape(step) + "...\n\n [gray]ESC: megszakítás[-]")
+				a.progress.SetText("\n Keresés: " + tview.Escape(step) + "...\n\n [navy]ESC: megszakítás[-]")
 			})
 		})
 		return nil
@@ -410,6 +593,7 @@ func (a *app) connect() {
 				})
 			}
 			list.SetBorder(true).SetTitle(" Több TVCnet van: melyikhez kapcsolódjak? ")
+			dialogList(list)
 			a.dialog(list, 60, 2*len(devs)+2)
 		}
 		return nil
@@ -434,7 +618,10 @@ func (a *app) dial(addr string) {
 		s.Ask = a.onAsk
 		s.Canceled = a.cancel.Load
 		s.Notice = func(msg string) { a.tv.QueueUpdateDraw(func() { a.message("%s", msg) }) }
-		a.sess = s
+		a.sess, a.conn = s, c
+		if a.drive == driveFlash {
+			return nil
+		}
 		a.tvc.dir = s.Cwd()
 		entries, err = s.ListDir(a.tvc.dir)
 		return err
@@ -442,6 +629,17 @@ func (a *app) dial(addr string) {
 		a.setHeader()
 		if err != nil && a.sess == nil {
 			a.askAddress(fmt.Sprintf("Nem sikerült kapcsolódni (%s):\n%v", addr, err))
+			return nil
+		}
+		if a.drive == driveFlash {
+			a.message("Kapcsolódva: %s", addr)
+			return nil
+		}
+		a.tvc.label = a.driveLabel()
+		if proto.IsStatus(err, proto.NoSD) {
+			// Kártya nélkül is kapcsolódva maradunk, csak a TVC panel üres.
+			a.tvc.setItems(nil, "/", "")
+			a.message("Kapcsolódva: %s (nincs NanoSD vagy SD kártya)", addr)
 			return nil
 		}
 		if err != nil {
@@ -455,7 +653,16 @@ func (a *app) dial(addr string) {
 
 // askAddress egy cím megadását kéri (vagy a kilépést).
 func (a *app) askAddress(why string) {
-	a.choose(why, []string{"Cím megadása", "Újrapróbálás", "Kilépés"}, func(i int) {
+	buttons := []string{"Cím megadása", "Újrapróbálás", "Kilépés"}
+	if a.flashHost() != "" {
+		// A TVCnet flash-e a PCnet TVC nélkül is elérhető.
+		buttons = []string{"Cím megadása", "Újrapróbálás", "TVCnet flash", "Kilépés"}
+	}
+	a.choose(why, buttons, func(i int) {
+		if i >= 0 && buttons[i] == "TVCnet flash" {
+			a.useFlash()
+			return
+		}
 		switch i {
 		case 0:
 			a.input("A TVCnet címe (gép vagy gép:port)", a.opts.Host, func(s string) {
@@ -500,7 +707,7 @@ func (a *app) closeDialog() {
 
 // choose egy kérdés gombokkal; a done a gomb sorszámát kapja (ESC: -1).
 func (a *app) choose(text string, buttons []string, done func(int)) {
-	m := tview.NewModal().SetText(text).AddButtons(buttons).SetDoneFunc(func(i int, _ string) {
+	m := newModal().SetText(text).AddButtons(buttons).SetDoneFunc(func(i int, _ string) {
 		a.closeDialog()
 		if done != nil {
 			done(i)
@@ -514,6 +721,8 @@ func (a *app) choose(text string, buttons []string, done func(int)) {
 func (a *app) input(title, value string, done func(string)) {
 	f := tview.NewInputField().SetText(value).SetFieldWidth(50)
 	f.SetBorder(true).SetTitle(" " + title + " (Enter: rendben, ESC: mégse) ")
+	dialogBox(f.Box)
+	f.SetLabelColor(colDialogFg).SetFieldBackgroundColor(colBar).SetFieldTextColor(colDialogFg)
 	f.SetDoneFunc(func(k tcell.Key) {
 		text := strings.TrimSpace(f.GetText())
 		a.closeDialog()
@@ -537,25 +746,26 @@ type item struct {
 }
 
 type panel struct {
-	remote bool // true: a TVC kártyája
+	remote bool   // true: a TVC kártyája (vagy a TVCnet flash-e)
+	label  string // a felirat eleje: "PC", "TVC" vagy "Flash"
 	table  *tview.Table
 	dir    string // PC: abszolút mappa; TVC: abszolút útvonal a kártyán
 	items  []item
 }
 
 func newPanel(remote bool) *panel {
-	p := &panel{remote: remote, table: tview.NewTable().SetSelectable(true, false)}
+	p := &panel{remote: remote, label: "PC", table: tview.NewTable().SetSelectable(true, false)}
+	if remote {
+		p.label = "TVC"
+	}
 	p.table.SetBorder(true)
-	p.table.SetSelectedStyle(tcell.StyleDefault.Background(tcell.ColorTeal).Foreground(tcell.ColorWhite))
+	p.table.SetSelectedStyle(tcell.StyleDefault.Background(colBar).Foreground(tcell.ColorBlack))
 	return p
 }
 
 // title a panel kerete fölötti felirat.
 func (p *panel) title() string {
-	if p.remote {
-		return " TVC: " + p.dir + " "
-	}
-	return " PC: " + p.dir + " "
+	return " " + p.label + ": " + p.dir + " "
 }
 
 // atRoot: a panel a gyökérben van-e (nincs ".." sor).
@@ -573,20 +783,21 @@ func (p *panel) render(keep string) {
 	sel := 0
 	for r, it := range p.items {
 		name, size := it.name, ""
-		color := tcell.ColorWhite
+		color := colFile
 		switch {
 		case it.name == "..":
 			size = "fel"
+			color = colDir
 		case it.isDir:
 			name += "/"
 			size = "könyvtár"
-			color = tcell.ColorAqua
+			color = colDir
 		default:
 			size = formatSize(it.size)
 		}
 		if it.marked {
 			name = "*" + name
-			color = tcell.ColorYellow
+			color = colMarked
 		} else {
 			name = " " + name
 		}
@@ -668,15 +879,22 @@ func (a *app) loadPC(keep string) {
 
 // loadTVC a TVC panel újraolvasása háttérben.
 func (a *app) loadTVC(dir, keep string) {
-	if a.sess == nil {
+	s := a.cur()
+	if s == nil {
 		return
 	}
 	var entries []proto.Entry
 	a.work("Lista", func() error {
 		var err error
-		entries, err = a.sess.ListDir(dir)
+		entries, err = s.ListDir(dir)
 		return err
 	}, func(err error) error {
+		a.setHeader()
+		if proto.IsStatus(err, proto.NoSD) {
+			a.tvc.setItems(nil, "/", "")
+			a.message("%v", err)
+			return nil
+		}
 		if err == nil {
 			a.tvc.setItems(entries, xfer.Clean(dir), keep)
 		}
@@ -752,7 +970,7 @@ func (a *app) selection(p *panel) []item {
 }
 
 func (a *app) connected() bool {
-	if a.sess == nil {
+	if a.cur() == nil {
 		a.message("Nincs kapcsolat a TVC-vel.")
 		return false
 	}
@@ -765,7 +983,7 @@ func (a *app) runOp(title string, count int, op func(s *xfer.Session) error) {
 	if !a.connected() {
 		return
 	}
-	s := a.sess
+	s := a.cur()
 	var entries []proto.Entry
 	var listErr error
 	listed := false
@@ -781,6 +999,7 @@ func (a *app) runOp(title string, count int, op func(s *xfer.Session) error) {
 		return err
 	}, func(err error) error {
 		a.loadPC(keepPC)
+		a.setHeader() // a flash szabad helye változhatott
 		if listed {
 			a.tvc.setItems(entries, a.tvc.dir, keepTVC)
 		}
